@@ -334,13 +334,16 @@ def _petkit_summary(pets: Dict[str, Any]) -> Dict[str, Any]:
         except ValueError:
             return None
 
-    err = _find_state("error", domain="sensor")
-    if err in ("unknown", "unavailable", "none", "None", "ok", ""):
-        err = None
+    _no_error_vals = {"unknown", "unavailable", "none", "ok", "no error", "no_error", "normal", ""}
+
+    def _clean_err(raw: Optional[str]) -> Optional[str]:
+        s = (raw or "").strip()
+        return None if s.lower() in _no_error_vals else s
+
+    err = _clean_err(_find_state("error", domain="sensor"))
     for eid, info in pets.items():
         if eid.lower().startswith("sensor.") and eid.lower().endswith("_error"):
-            st = str(info.get("state") or "")
-            err = None if st in ("unknown", "unavailable", "none", "None", "ok", "") else st
+            err = _clean_err(str(info.get("state") or ""))
             break
 
     wastebin_filled = _find_state("wastebin_filled", domain="binary_sensor") == "on"
@@ -351,6 +354,11 @@ def _petkit_summary(pets: Dict[str, Any]) -> Dict[str, Any]:
     litter_weight = _find_state("litter_weight", domain="sensor")
     n50_days = _to_int(_find_state("n50_left_days", domain="sensor"))
     n60_days = _to_int(_find_state("n60_left_days", domain="sensor"))
+    # Petkit uses -1 to indicate an uninstalled/not-applicable deodorizer (e.g. no N60 installed).
+    if n50_days is not None and n50_days < 0:
+        n50_days = None
+    if n60_days is not None and n60_days < 0:
+        n60_days = None
     last_used_by = _find_state("last_used_by", domain="sensor")
     if last_used_by in ("unknown", "unavailable", "None", ""):
         last_used_by = None
@@ -361,7 +369,7 @@ def _petkit_summary(pets: Dict[str, Any]) -> Dict[str, Any]:
         alerts.append("集便仓满")
     if sand_lack:
         alerts.append("缺砂")
-    if (n50_days is not None and n50_days <= 0) or (n60_days is not None and n60_days <= 0):
+    if (n50_days is not None and n50_days == 0) or (n60_days is not None and n60_days == 0):
         alerts.append("除臭到期")
     elif (n50_days is not None and n50_days <= 3) or (n60_days is not None and n60_days <= 3):
         alerts.append("除臭快到期")
@@ -899,12 +907,16 @@ def get_smarthome_rooms(config: Dict[str, Any]) -> Dict[str, Any]:
             pet_sensors["weight_error"] = val == "on"
         elif low.endswith("_odor_eliminator_n50_left_days"):
             try:
-                pet_sensors["n50_days"] = int(float(val))
+                days = int(float(val))
+                if days >= 0:
+                    pet_sensors["n50_days"] = days
             except (TypeError, ValueError):
                 pass
         elif low.endswith("_odor_eliminator_n60_left_days"):
             try:
-                pet_sensors["n60_days"] = int(float(val))
+                days = int(float(val))
+                if days >= 0:
+                    pet_sensors["n60_days"] = days
             except (TypeError, ValueError):
                 pass
         elif low.endswith("_times_used"):
@@ -916,7 +928,7 @@ def get_smarthome_rooms(config: Dict[str, Any]) -> Dict[str, Any]:
             if val not in ("unknown", "unavailable", "none", ""):
                 pet_sensors["last_used_by"] = val
         elif low.endswith("_error"):
-            if val not in ("unknown", "unavailable", "none", "ok", ""):
+            if val.strip().lower() not in ("unknown", "unavailable", "none", "ok", "no error", "no_error", "normal", ""):
                 pet_sensors["error"] = val
 
     watering_eid = str(hass.get("watering_entity_id", "")).strip()

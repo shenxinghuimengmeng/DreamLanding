@@ -765,7 +765,7 @@ struct SmartHomePetkitSensors: Codable, Hashable {
         if wastebinFilled == true { list.append("集便盒已满") }
         if sandLack == true { list.append("猫砂不足") }
         if weightError == true { list.append("称重异常") }
-        if let n50 = n50Days, n50 <= 0 { list.append("N50 除味已到期") }
+        if let n50 = n50Days, n50 == 0 { list.append("N50 除味已到期") }
         if let n60 = n60Days, n60 == 0 { list.append("N60 除味已到期") }
         if list.isEmpty, let err = error, !err.isEmpty { list.append(err) }
         return list

@@ -566,11 +566,11 @@ struct SmartHomeView: View {
                             value: timesUsedText(s),
                             alert: false
                         )
-                        if let n50 = s.n50Days {
+                        if let n50 = s.n50Days, n50 >= 0 {
                             sensorChip(
                                 "N50 除味",
-                                value: n50 <= 0 ? "已到期" : "剩 \(n50) 天",
-                                alert: n50 <= 0
+                                value: n50 == 0 ? "已到期" : "剩 \(n50) 天",
+                                alert: n50 == 0
                             )
                         }
                         if let n60 = s.n60Days, n60 >= 0 {

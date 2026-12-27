@@ -516,6 +516,46 @@ class DreamServerTest(unittest.TestCase):
         self.assertNotIn("status_note", summary3["signals"]["location.place"]["value"])
         self.assertNotIn("状态：", summary3["summary_text"])
 
+    def test_petkit_summary_negative_deodorizer_and_no_error(self) -> None:
+        from extensions_smarthome import _petkit_summary
+
+        def _pets(n50: str, n60: str, err: str = "No error") -> dict:
+            return {
+                "sensor.petkit_max2_error": {"state": err},
+                "sensor.petkit_max2_odor_eliminator_n50_left_days": {"state": n50},
+                "sensor.petkit_max2_odor_eliminator_n60_left_days": {"state": n60},
+                "binary_sensor.petkit_max2_wastebin_filled": {"state": "off"},
+                "binary_sensor.petkit_max2_sand_lack": {"state": "off"},
+                "binary_sensor.petkit_max2_toilet_occupied": {"state": "off"},
+            }
+
+        # -1 means uninstalled/not-applicable, and "No error" must not trigger an alert.
+        s = _petkit_summary(_pets("15", "-1", "No error"))
+        self.assertEqual(s["n50_days"], 15)
+        self.assertIsNone(s["n60_days"])
+        self.assertIsNone(s["error"])
+        self.assertEqual(s["alerts"], [])
+
+        s_both_uninstalled = _petkit_summary(_pets("-1", "-1", "normal"))
+        self.assertIsNone(s_both_uninstalled["n50_days"])
+        self.assertIsNone(s_both_uninstalled["n60_days"])
+        self.assertIsNone(s_both_uninstalled["error"])
+        self.assertEqual(s_both_uninstalled["alerts"], [])
+
+        s_soon = _petkit_summary(_pets("2", "-1", "no_error"))
+        self.assertEqual(s_soon["alerts"], ["除臭快到期"])
+
+        s_due = _petkit_summary(_pets("0", "-1", "No error"))
+        self.assertEqual(s_due["n50_days"], 0)
+        self.assertEqual(s_due["alerts"], ["除臭到期"])
+
+        s_real_err = _petkit_summary(_pets("15", "-1", "Motor jammed"))
+        self.assertEqual(s_real_err["error"], "Motor jammed")
+        self.assertEqual(s_real_err["alerts"], ["异常"])
+
+        s_bin_full = _petkit_summary(_pets("15", "-1", "Bin is full"))
+        self.assertEqual(s_bin_full["alerts"], ["集便仓满"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
