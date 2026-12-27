@@ -8,6 +8,8 @@ struct SmartHomeView: View {
     @State private var rooms: SmartHomeRoomsResponse?
     @State private var isLoading = false
     @State private var busyID: String?
+    @State private var optimisticPetkitMaintenance: Bool?
+    @State private var petkitPollTask: Task<Void, Never>?
     @State private var errorMsg: String?
     @State private var notice: String?
     @State private var showAllOffConfirm = false
@@ -582,32 +584,35 @@ struct SmartHomeView: View {
                         }
                     }
 
-                    if pk.maintenance {
+                    let isMaintenance = optimisticPetkitMaintenance ?? pk.maintenance
+                    let canEnterMaintenance = !isMaintenance && busyID == nil
+                    let canExitMaintenance = isMaintenance && busyID == nil
+                    let canScoop = !isMaintenance && busyID == nil
+
+                    HStack(spacing: 8) {
+                        Button {
+                            Task { await press(pk.button(suffix: "_maintenance_start")) }
+                        } label: {
+                            petkitActionChip("进入维护模式", filled: canEnterMaintenance, enabled: canEnterMaintenance)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!canEnterMaintenance)
+
                         Button {
                             Task { await press(pk.button(suffix: "_maintenance_exit")) }
                         } label: {
-                            chipLabelText("退出维护模式", filled: true)
+                            petkitActionChip("退出维护模式", filled: canExitMaintenance, enabled: canExitMaintenance)
                         }
                         .buttonStyle(.plain)
-                        .disabled(busyID != nil)
-                    } else {
-                        HStack(spacing: 8) {
-                            Button {
-                                Task { await press(pk.button(suffix: "_maintenance_start")) }
-                            } label: {
-                                chipLabelText("进入维护模式", filled: true)
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(busyID != nil)
+                        .disabled(!canExitMaintenance)
 
-                            Button {
-                                Task { await press(pk.button(suffix: "_scoop")) }
-                            } label: {
-                                chipLabelText("立即清理", filled: false)
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(busyID != nil)
+                        Button {
+                            Task { await press(pk.button(suffix: "_scoop")) }
+                        } label: {
+                            petkitActionChip("立即清理", filled: false, enabled: canScoop)
                         }
+                        .buttonStyle(.plain)
+                        .disabled(!canScoop)
                     }
                 }
                 .padding(14)
@@ -622,7 +627,7 @@ struct SmartHomeView: View {
     }
 
     private func petkitSubtitle(_ pk: SmartHomePetkit) -> String {
-        if pk.maintenance {
+        if optimisticPetkitMaintenance ?? pk.maintenance {
             return "维护模式进行中 · 加完猫砂记得退出"
         }
         if pk.sensors.toiletOccupied == true {
@@ -1066,6 +1071,19 @@ struct SmartHomeView: View {
             .clipShape(Capsule())
     }
 
+    private func petkitActionChip(_ title: String, filled: Bool, enabled: Bool) -> some View {
+        Text(title)
+            .font(.caption.weight(.bold))
+            .lineLimit(1)
+            .minimumScaleFactor(0.85)
+            .foregroundStyle(enabled ? (filled ? DreamTheme.pillDarkFg : DreamTheme.inkPrimary) : DreamTheme.inkSecondary.opacity(0.65))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(enabled ? (filled ? DreamTheme.pillDarkBg : DreamTheme.softSurface) : DreamTheme.softSurface.opacity(0.55))
+            .clipShape(Capsule())
+            .opacity(enabled ? 1.0 : 0.6)
+    }
+
     // MARK: - 动作
 
     @MainActor
@@ -1135,12 +1153,56 @@ struct SmartHomeView: View {
     private func pressEntity(_ entityId: String) async {
         busyID = entityId
         notice = nil
+        let expectedMaintenance: Bool?
+        if entityId.hasSuffix("_maintenance_start") {
+            expectedMaintenance = true
+        } else if entityId.hasSuffix("_maintenance_exit") {
+            expectedMaintenance = false
+        } else {
+            expectedMaintenance = nil
+        }
+        let previousOptimistic = optimisticPetkitMaintenance
+        if let expectedMaintenance {
+            petkitPollTask?.cancel()
+            optimisticPetkitMaintenance = expectedMaintenance
+        }
         defer { busyID = nil }
         do {
             try await DreamAPIClient.shared.smartHomeAction(entityId: entityId, service: "press")
-            await reload()
+            if let expectedMaintenance {
+                startPetkitMaintenancePoll(expected: expectedMaintenance)
+            } else {
+                await reload()
+            }
         } catch {
+            if expectedMaintenance != nil {
+                optimisticPetkitMaintenance = previousOptimistic
+            }
             errorMsg = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    private func startPetkitMaintenancePoll(expected: Bool) {
+        petkitPollTask?.cancel()
+        petkitPollTask = Task { @MainActor in
+            let delaysNs: [UInt64] = [
+                1_200_000_000,
+                1_500_000_000,
+                2_000_000_000,
+                2_500_000_000,
+                3_000_000_000
+            ]
+            for delay in delaysNs {
+                try? await Task.sleep(nanoseconds: delay)
+                guard !Task.isCancelled else { return }
+                await reload()
+                if rooms?.petkit?.maintenance == expected {
+                    optimisticPetkitMaintenance = nil
+                    return
+                }
+            }
+            optimisticPetkitMaintenance = nil
         }
     }
 

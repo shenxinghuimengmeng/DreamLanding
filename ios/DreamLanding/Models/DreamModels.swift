@@ -484,7 +484,7 @@ struct StationFence: Codable, Identifiable, Hashable {
     }
 
     /// 服务端 /api/station_fences 返回的一条记录
-    struct ServerRecord: Codable, Hashable {
+    struct ServerRecord: Codable, Identifiable, Hashable {
         let id: Int
         let name: String
         let stationName: String

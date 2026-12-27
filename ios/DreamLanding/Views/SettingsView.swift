@@ -19,16 +19,8 @@ struct SettingsView: View {
     @State private var newFencePriority = 1
     @State private var showFenceMapPicker = false
 
-    // 常用地点编辑弹窗
-    @State private var editingFenceId: UUID? = nil
-    @State private var showEditFenceSheet = false
-    @State private var editFenceName = ""
-    @State private var editFenceStatusNote = ""
-    @State private var editFenceRadius = "200"
-    @State private var editFenceIsHome = false
-    @State private var editFencePriority = 1
-    @State private var editFenceCoord: CLLocationCoordinate2D? = nil
-    @State private var showEditFenceMapPicker = false
+    // 常用地点编辑弹窗（使用 .sheet(item:) 确保首帧状态已就绪）
+    @State private var editingFence: FencePlace? = nil
 
     // 快递驿站（服务端 station_fences + 本地地理围栏坐标）
     @State private var stationFences: [StationFence.ServerRecord] = []
@@ -39,11 +31,8 @@ struct SettingsView: View {
     @State private var stationError: String?
     @State private var showStationMapPicker = false
 
-    // 快递驿站编辑弹窗
+    // 快递驿站编辑弹窗（使用 .sheet(item:) 确保首帧状态已就绪）
     @State private var editingStation: StationFence.ServerRecord? = nil
-    @State private var showEditStationSheet = false
-    @State private var editStationName = ""
-    @State private var editStationRadius = "150"
 
     // 短信自动提取状态与测试
     @State private var smsStatus: DreamAPIClient.SmsWatcherStatus?
@@ -169,14 +158,7 @@ struct SettingsView: View {
                         ForEach($config.fences) { $f in
                             HStack(spacing: 8) {
                                 Button {
-                                    editingFenceId = f.id
-                                    editFenceName = f.name
-                                    editFenceStatusNote = f.statusNote ?? ""
-                                    editFenceRadius = String(Int(f.radiusMeters))
-                                    editFenceIsHome = f.isHome
-                                    editFencePriority = f.priority
-                                    editFenceCoord = CLLocationCoordinate2D(latitude: f.latitude, longitude: f.longitude)
-                                    showEditFenceSheet = true
+                                    editingFence = f
                                 } label: {
                                     VStack(alignment: .leading, spacing: 2) {
                                         let displayName = f.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "未命名地点" : f.name
@@ -235,9 +217,6 @@ struct SettingsView: View {
                             HStack {
                                 Button {
                                     editingStation = f
-                                    editStationName = f.name
-                                    editStationRadius = String(Int(f.radiusMeters))
-                                    showEditStationSheet = true
                                 } label: {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(f.name)
@@ -456,99 +435,38 @@ struct SettingsView: View {
                     Task { await addStation(coord: coord) }
                 }
             }
-            .sheet(isPresented: $showEditFenceSheet) {
-                NavigationStack {
-                    Form {
-                        Section("地点信息") {
-                            TextField("地点名称（如：家、公司）", text: $editFenceName)
-                            TextField("状态描述（可选，如 工作中、护理中）", text: $editFenceStatusNote)
-                            TextField("感应范围（米，默认 200）", text: $editFenceRadius)
-                                .keyboardType(.numberPad)
-                            Toggle("标记为「家」", isOn: $editFenceIsHome)
-                            Toggle("设为常驻优先（超 20 个时优先保留）", isOn: Binding(
-                                get: { editFenceIsHome || editFencePriority >= 2 },
-                                set: { editFencePriority = $0 ? 2 : 1 }
-                            ))
-                        }
-                        Section("位置") {
-                            if let c = editFenceCoord {
-                                Text(String(format: "当前坐标：%.5f, %.5f", c.latitude, c.longitude))
-                                    .font(.caption)
-                                    .foregroundStyle(DreamTheme.inkSecondary)
-                            }
-                            Button("用我当前所在位置") {
-                                if let c = collector.currentCoordinate() {
-                                    editFenceCoord = c
-                                }
-                            }
-                            Button("在地图上重新选点") {
-                                showEditFenceSheet = false
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                                    showEditFenceMapPicker = true
-                                }
-                            }
-                        }
-                        Section {
-                            Button("保存修改") {
-                                saveFenceEdit()
-                            }
-                            .disabled(editFenceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                            Button("删除这个地点", role: .destructive) {
-                                deleteEditingFence()
-                            }
-                        }
+            .sheet(item: $editingFence) { fence in
+                EditFenceSheet(
+                    fence: fence,
+                    currentCoordinate: { collector.currentCoordinate() },
+                    onSave: { name, note, radius, isHome, priority, coord in
+                        saveFenceEdit(
+                            fenceId: fence.id,
+                            name: name,
+                            note: note,
+                            radius: radius,
+                            isHome: isHome,
+                            priority: priority,
+                            coord: coord
+                        )
+                    },
+                    onDelete: {
+                        deleteEditingFence(fenceId: fence.id)
                     }
-                    .navigationTitle("编辑常用地点")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("取消") { showEditFenceSheet = false }
-                        }
-                    }
-                }
+                )
             }
-            .sheet(isPresented: $showEditFenceMapPicker) {
-                MapCoordinatePickerSheet(
-                    title: "重新选择「\(editFenceName)」位置",
-                    initialCenter: editFenceCoord ?? collector.currentCoordinate()
-                ) { coord in
-                    editFenceCoord = coord
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                        showEditFenceSheet = true
+            .sheet(item: $editingStation) { station in
+                EditStationSheet(
+                    station: station,
+                    busy: stationBusy,
+                    onSave: { name, radius in
+                        Task { await saveStationEdit(station, name: name, radius: radius) }
+                    },
+                    onDelete: {
+                        editingStation = nil
+                        Task { await deleteStation(station) }
                     }
-                }
-            }
-            .sheet(isPresented: $showEditStationSheet) {
-                NavigationStack {
-                    Form {
-                        Section("驿站信息") {
-                            TextField("驿站名字（与短信取件地址一致或包含）", text: $editStationName)
-                            TextField("提醒范围（米，默认 150）", text: $editStationRadius)
-                                .keyboardType(.numberPad)
-                        }
-                        Section {
-                            Button("保存修改") {
-                                if let st = editingStation {
-                                    Task { await saveStationEdit(st) }
-                                }
-                            }
-                            .disabled(editStationName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || stationBusy)
-                            Button("删除这个驿站", role: .destructive) {
-                                if let st = editingStation {
-                                    showEditStationSheet = false
-                                    Task { await deleteStation(st) }
-                                }
-                            }
-                        }
-                    }
-                    .navigationTitle("编辑快递驿站")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("取消") { showEditStationSheet = false }
-                        }
-                    }
-                }
+                )
             }
         }
     }
@@ -627,11 +545,11 @@ struct SettingsView: View {
         }
     }
 
-    private func saveStationEdit(_ f: StationFence.ServerRecord) async {
+    private func saveStationEdit(_ f: StationFence.ServerRecord, name rawName: String, radius rawRadius: String) async {
         guard !stationBusy else { return }
-        let name = editStationName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { return }
-        let radius = max(30, Double(editStationRadius) ?? f.radiusMeters)
+        let radius = max(30, Double(rawRadius) ?? f.radiusMeters)
         stationBusy = true
         stationError = nil
         defer { stationBusy = false }
@@ -649,7 +567,6 @@ struct SettingsView: View {
                 config.stationFences[li].radiusMeters = updated.radiusMeters
                 collector.updateFencesMonitoring(config.fences)
             }
-            showEditStationSheet = false
             editingStation = nil
             testStatus = "已更新驿站：\(updated.name)"
         } catch {
@@ -657,40 +574,41 @@ struct SettingsView: View {
         }
     }
 
-    private func saveFenceEdit() {
-        guard let fid = editingFenceId,
-              let idx = config.fences.firstIndex(where: { $0.id == fid }) else {
-            showEditFenceSheet = false
+    private func saveFenceEdit(
+        fenceId: UUID,
+        name rawName: String,
+        note rawNote: String,
+        radius rawRadius: String,
+        isHome: Bool,
+        priority: Int,
+        coord: CLLocationCoordinate2D?
+    ) {
+        guard let idx = config.fences.firstIndex(where: { $0.id == fenceId }) else {
+            editingFence = nil
             return
         }
-        let name = editFenceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { return }
-        let radius = max(50, Double(editFenceRadius) ?? config.fences[idx].radiusMeters)
-        let note = editFenceStatusNote.trimmingCharacters(in: .whitespacesAndNewlines)
+        let radius = max(50, Double(rawRadius) ?? config.fences[idx].radiusMeters)
+        let note = rawNote.trimmingCharacters(in: .whitespacesAndNewlines)
         config.fences[idx].name = name
         config.fences[idx].statusNote = note.isEmpty ? nil : note
         config.fences[idx].radiusMeters = radius
-        config.fences[idx].isHome = editFenceIsHome
-        config.fences[idx].priority = editFenceIsHome ? 2 : editFencePriority
-        if let c = editFenceCoord {
+        config.fences[idx].isHome = isHome
+        config.fences[idx].priority = isHome ? 2 : priority
+        if let c = coord {
             config.fences[idx].latitude = c.latitude
             config.fences[idx].longitude = c.longitude
         }
         collector.updateFencesMonitoring(config.fences)
-        showEditFenceSheet = false
-        editingFenceId = nil
+        editingFence = nil
         testStatus = "已更新地点：\(name)"
     }
 
-    private func deleteEditingFence() {
-        guard let fid = editingFenceId else {
-            showEditFenceSheet = false
-            return
-        }
-        config.fences.removeAll { $0.id == fid }
+    private func deleteEditingFence(fenceId: UUID) {
+        config.fences.removeAll { $0.id == fenceId }
         collector.updateFencesMonitoring(config.fences)
-        showEditFenceSheet = false
-        editingFenceId = nil
+        editingFence = nil
         testStatus = "已删除常用地点"
     }
 
@@ -865,6 +783,146 @@ struct MapCoordinatePickerSheet: View {
             searchResults = Array(resp.mapItems.prefix(6))
             if let first = resp.mapItems.first {
                 region.center = first.placemark.coordinate
+            }
+        }
+    }
+}
+
+private struct EditFenceSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let currentCoordinate: () -> CLLocationCoordinate2D?
+    let onSave: (String, String, String, Bool, Int, CLLocationCoordinate2D?) -> Void
+    let onDelete: () -> Void
+
+    @State private var name: String
+    @State private var statusNote: String
+    @State private var radius: String
+    @State private var isHome: Bool
+    @State private var priority: Int
+    @State private var coord: CLLocationCoordinate2D?
+    @State private var showMapPicker = false
+
+    init(
+        fence: FencePlace,
+        currentCoordinate: @escaping () -> CLLocationCoordinate2D?,
+        onSave: @escaping (String, String, String, Bool, Int, CLLocationCoordinate2D?) -> Void,
+        onDelete: @escaping () -> Void
+    ) {
+        self.currentCoordinate = currentCoordinate
+        self.onSave = onSave
+        self.onDelete = onDelete
+        _name = State(initialValue: fence.name)
+        _statusNote = State(initialValue: fence.statusNote ?? "")
+        _radius = State(initialValue: String(Int(fence.radiusMeters)))
+        _isHome = State(initialValue: fence.isHome)
+        _priority = State(initialValue: fence.priority)
+        _coord = State(initialValue: CLLocationCoordinate2D(latitude: fence.latitude, longitude: fence.longitude))
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("地点信息") {
+                    TextField("地点名称（如：家、公司）", text: $name)
+                    TextField("状态描述（可选，如 工作中、护理中）", text: $statusNote)
+                    TextField("感应范围（米，默认 200）", text: $radius)
+                        .keyboardType(.numberPad)
+                    Toggle("标记为「家」", isOn: $isHome)
+                    Toggle("设为常驻优先（超 20 个时优先保留）", isOn: Binding(
+                        get: { isHome || priority >= 2 },
+                        set: { priority = $0 ? 2 : 1 }
+                    ))
+                }
+                Section("位置") {
+                    if let c = coord {
+                        Text(String(format: "当前坐标：%.5f, %.5f", c.latitude, c.longitude))
+                            .font(.caption)
+                            .foregroundStyle(DreamTheme.inkSecondary)
+                    }
+                    Button("用我当前所在位置") {
+                        if let c = currentCoordinate() {
+                            coord = c
+                        }
+                    }
+                    Button("在地图上重新选点") {
+                        showMapPicker = true
+                    }
+                }
+                Section {
+                    Button("保存修改") {
+                        onSave(name, statusNote, radius, isHome, priority, coord)
+                    }
+                    .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button("删除这个地点", role: .destructive) {
+                        onDelete()
+                    }
+                }
+            }
+            .navigationTitle("编辑常用地点")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+            }
+            .sheet(isPresented: $showMapPicker) {
+                MapCoordinatePickerSheet(
+                    title: "重新选择「\(name)」位置",
+                    initialCenter: coord ?? currentCoordinate()
+                ) { picked in
+                    coord = picked
+                }
+            }
+        }
+    }
+}
+
+private struct EditStationSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let busy: Bool
+    let onSave: (String, String) -> Void
+    let onDelete: () -> Void
+
+    @State private var name: String
+    @State private var radius: String
+
+    init(
+        station: StationFence.ServerRecord,
+        busy: Bool,
+        onSave: @escaping (String, String) -> Void,
+        onDelete: @escaping () -> Void
+    ) {
+        self.busy = busy
+        self.onSave = onSave
+        self.onDelete = onDelete
+        _name = State(initialValue: station.name)
+        _radius = State(initialValue: String(Int(station.radiusMeters)))
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("驿站信息") {
+                    TextField("驿站名字（与短信取件地址一致或包含）", text: $name)
+                    TextField("提醒范围（米，默认 150）", text: $radius)
+                        .keyboardType(.numberPad)
+                }
+                Section {
+                    Button("保存修改") {
+                        onSave(name, radius)
+                    }
+                    .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy)
+                    Button("删除这个驿站", role: .destructive) {
+                        onDelete()
+                    }
+                }
+            }
+            .navigationTitle("编辑快递驿站")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
             }
         }
     }
