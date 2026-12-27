@@ -42,6 +42,8 @@ final class SignalCollector: NSObject, ObservableObject {
     private var lastLocation: CLLocation?
     private var lastReportedLocation: CLLocation?
     private var lastAutoReportAt: Date?
+    private let lastConfirmedHomeIDKey = "dl_last_confirmed_home_id"
+    private let lastConfirmedHomeAtKey = "dl_last_confirmed_home_at"
     private let geocoder = CLGeocoder()
     private var cachedGeo: (lat: Double, lon: Double, city: String?, district: String?, poi: String?, at: Date)?
     private var stationRegions: [String: (name: String, radius: Double)] = [:]
@@ -270,7 +272,7 @@ final class SignalCollector: NSObject, ObservableObject {
             ),
             "device.network": SignalPayload(
                 status: "ok",
-                value: AnyCodable(["type": currentNetworkType]),
+                value: AnyCodable(["type": currentEffectiveNetworkType()]),
                 observedAt: nowISO
             ),
             "location.place": SignalPayload(
@@ -413,6 +415,37 @@ final class SignalCollector: NSObject, ObservableObject {
         lastSyncAt = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .short)
     }
 
+    private func currentEffectiveNetworkType() -> String {
+        if currentNetworkType != "unknown" {
+            return currentNetworkType
+        }
+        let path = pathMonitor.currentPath
+        if path.status != .satisfied { return "offline" }
+        if path.usesInterfaceType(.wifi) { return "wifi" }
+        if path.usesInterfaceType(.cellular) { return "cellular" }
+        return "other"
+    }
+
+    private func recordConfirmedHome(_ id: UUID) {
+        let defaults = UserDefaults.standard
+        defaults.set(id.uuidString, forKey: lastConfirmedHomeIDKey)
+        defaults.set(Date().timeIntervalSince1970, forKey: lastConfirmedHomeAtKey)
+    }
+
+    private func clearConfirmedHome() {
+        let defaults = UserDefaults.standard
+        defaults.removeObject(forKey: lastConfirmedHomeIDKey)
+        defaults.removeObject(forKey: lastConfirmedHomeAtKey)
+    }
+
+    private func isRecentlyConfirmedHome(_ id: UUID, within maxAge: TimeInterval = 30 * 60) -> Bool {
+        let defaults = UserDefaults.standard
+        guard defaults.string(forKey: lastConfirmedHomeIDKey) == id.uuidString else { return false }
+        let ts = defaults.double(forKey: lastConfirmedHomeAtKey)
+        guard ts > 0 else { return false }
+        return Date().timeIntervalSince1970 - ts <= maxAge
+    }
+
     private func resolvePlaceSemantic() -> (status: String, name: String, isHome: Bool, statusNote: String) {
         guard let loc = lastLocation ?? locationManager.location else {
             currentPlaceStatusNote = ""
@@ -424,15 +457,65 @@ final class SignalCollector: NSObject, ObservableObject {
                 if a.isHome != b.isHome { return a.isHome && !b.isHome }
                 return a.radiusMeters < b.radiusMeters
             }
+        let accuracy = max(0, loc.horizontalAccuracy)
+        let isOnWiFi = (currentEffectiveNetworkType() == "wifi")
+
+        // 1) 严格围栏半径优先匹配（防止误把其他已设围栏判成家）
         for f in fences {
             let target = CLLocation(latitude: f.latitude, longitude: f.longitude)
-            if loc.distance(from: target) <= max(50, f.radiusMeters) {
+            let baseRadius = max(50, f.radiusMeters)
+            if loc.horizontalAccuracy >= 0 && loc.distance(from: target) <= baseRadius {
                 let note = (f.statusNote ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 currentPlaceLabel = f.name
                 currentPlaceStatusNote = note
+                if f.isHome {
+                    recordConfirmedHome(f.id)
+                } else {
+                    clearConfirmedHome()
+                }
                 return ("ok", f.name, f.isHome, note)
             }
         }
+
+        // 2) 家围栏防漂移兜底：Wi-Fi 在线 / 近期已在家确认 + 定位精度误差滞回
+        let homeFences = fences.filter { $0.isHome }
+        for f in homeFences {
+            let target = CLLocation(latitude: f.latitude, longitude: f.longitude)
+            let dist = loc.distance(from: target)
+            let baseRadius = max(50, f.radiusMeters)
+            let recentlyHome = isRecentlyConfirmedHome(f.id)
+
+            // 坐标无效（horizontalAccuracy < 0）时若刚确认在家且仍连着 Wi-Fi，维持在家
+            if loc.horizontalAccuracy < 0 {
+                if recentlyHome && isOnWiFi {
+                    let note = (f.statusNote ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    currentPlaceLabel = f.name
+                    currentPlaceStatusNote = note
+                    recordConfirmedHome(f.id)
+                    return ("ok", f.name, true, note)
+                }
+                continue
+            }
+
+            let wifiRadius = max(baseRadius + 250, 450) + min(accuracy, 200)
+            let hysteresisRadius = max(baseRadius + 150, baseRadius * 1.5) + min(accuracy, 150)
+
+            let matchByWiFi = isOnWiFi && dist <= wifiRadius
+            let matchByLowAccuracyAtHome = recentlyHome && isOnWiFi && accuracy >= 400 && dist <= 1200
+            let matchByHysteresis = recentlyHome && dist <= hysteresisRadius && (isOnWiFi || accuracy > 80)
+
+            if matchByWiFi || matchByLowAccuracyAtHome || matchByHysteresis {
+                let note = (f.statusNote ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                currentPlaceLabel = f.name
+                currentPlaceStatusNote = note
+                if matchByWiFi {
+                    recordConfirmedHome(f.id)
+                }
+                return ("ok", f.name, true, note)
+            }
+        }
+
+        clearConfirmedHome()
         currentPlaceLabel = "外出中"
         currentPlaceStatusNote = ""
         return ("ok", "外出中", false, "")
