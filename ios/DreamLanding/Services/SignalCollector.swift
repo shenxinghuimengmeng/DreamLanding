@@ -11,6 +11,7 @@ final class SignalCollector: NSObject, ObservableObject {
     static let shared = SignalCollector()
 
     @Published var currentPlaceLabel: String = "未知"
+    @Published var currentPlaceStatusNote: String = ""
     @Published var healthAuthorized: Bool = false
     @Published var locationStatus: CLAuthorizationStatus = .notDetermined
     @Published var lastSyncAt: String = "尚未同步"
@@ -274,7 +275,11 @@ final class SignalCollector: NSObject, ObservableObject {
             ),
             "location.place": SignalPayload(
                 status: placeInfo.status,
-                value: AnyCodable(["place_name": placeInfo.name, "is_home": placeInfo.isHome]),
+                value: AnyCodable(
+                    placeInfo.statusNote.isEmpty
+                        ? ["place_name": placeInfo.name, "is_home": placeInfo.isHome]
+                        : ["place_name": placeInfo.name, "is_home": placeInfo.isHome, "status_note": placeInfo.statusNote]
+                ),
                 observedAt: nowISO
             )
         ]
@@ -367,6 +372,9 @@ final class SignalCollector: NSObject, ObservableObject {
                 "district": geo.district ?? "",
                 "poi": geo.poi ?? ""
             ]
+            if !placeInfo.statusNote.isEmpty {
+                placeDict["status_note"] = placeInfo.statusNote
+            }
             if let loc = lastLocation ?? locationManager.location {
                 placeDict["lat_approx"] = (loc.coordinate.latitude * 100).rounded() / 100
                 placeDict["lon_approx"] = (loc.coordinate.longitude * 100).rounded() / 100
@@ -377,14 +385,18 @@ final class SignalCollector: NSObject, ObservableObject {
                 observedAt: nowISO
             )
         } else if let loc = lastLocation ?? locationManager.location {
+            var placeDict: [String: Any] = [
+                "place_name": placeInfo.name,
+                "is_home": placeInfo.isHome,
+                "lat_approx": (loc.coordinate.latitude * 100).rounded() / 100,
+                "lon_approx": (loc.coordinate.longitude * 100).rounded() / 100
+            ]
+            if !placeInfo.statusNote.isEmpty {
+                placeDict["status_note"] = placeInfo.statusNote
+            }
             signals["location.place"] = SignalPayload(
                 status: placeInfo.status,
-                value: AnyCodable([
-                    "place_name": placeInfo.name,
-                    "is_home": placeInfo.isHome,
-                    "lat_approx": (loc.coordinate.latitude * 100).rounded() / 100,
-                    "lon_approx": (loc.coordinate.longitude * 100).rounded() / 100
-                ]),
+                value: AnyCodable(placeDict),
                 observedAt: nowISO
             )
         }
@@ -401,9 +413,10 @@ final class SignalCollector: NSObject, ObservableObject {
         lastSyncAt = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .short)
     }
 
-    private func resolvePlaceSemantic() -> (status: String, name: String, isHome: Bool) {
+    private func resolvePlaceSemantic() -> (status: String, name: String, isHome: Bool, statusNote: String) {
         guard let loc = lastLocation ?? locationManager.location else {
-            return ("no_data", "未定位", false)
+            currentPlaceStatusNote = ""
+            return ("no_data", "未定位", false, "")
         }
         let fences = DreamConfigStore.shared.fences
             .filter { $0.enabled }
@@ -414,12 +427,15 @@ final class SignalCollector: NSObject, ObservableObject {
         for f in fences {
             let target = CLLocation(latitude: f.latitude, longitude: f.longitude)
             if loc.distance(from: target) <= max(50, f.radiusMeters) {
+                let note = (f.statusNote ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 currentPlaceLabel = f.name
-                return ("ok", f.name, f.isHome)
+                currentPlaceStatusNote = note
+                return ("ok", f.name, f.isHome, note)
             }
         }
         currentPlaceLabel = "外出中"
-        return ("ok", "外出中", false)
+        currentPlaceStatusNote = ""
+        return ("ok", "外出中", false, "")
     }
 
     /// 刷新本机 HealthKit 健康快照（不主动弹窗；未授权时各指标安全返回 nil）

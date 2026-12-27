@@ -433,6 +433,89 @@ class DreamServerTest(unittest.TestCase):
         self.assertEqual(slp_hk["last_night"]["source"], "healthkit")
         self.assertEqual(slp_hk["last_night"]["hours"], 7.2)
 
+    def test_location_status_note(self):
+        # 1) Initial place with status_note
+        code, r1 = self._req(
+            "POST",
+            "/api/report",
+            {
+                "schema_version": "1.0",
+                "report_id": "rpt-note-001",
+                "device_id": "iphone-demo",
+                "ts": "2026-12-27T10:00:00+08:00",
+                "trigger_reason": "geofence_enter",
+                "signals": {
+                    "location.place": {
+                        "status": "ok",
+                        "value": {
+                            "place_name": "护理中心",
+                            "is_home": False,
+                            "status_note": "  美美护理中  ",
+                        },
+                    }
+                },
+            },
+        )
+        self.assertEqual(code, 200)
+        code, summary = self._req("GET", "/api/state/summary")
+        self.assertEqual(code, 200)
+        self.assertEqual(summary["signals"]["location.place"]["value"]["status_note"], "美美护理中")
+        self.assertIn("护理中心", summary["summary_text"])
+        self.assertIn("状态：美美护理中", summary["summary_text"])
+
+        # 2) Move to another place with a different status_note -> event summary includes note
+        code, r2 = self._req(
+            "POST",
+            "/api/report",
+            {
+                "schema_version": "1.0",
+                "report_id": "rpt-note-002",
+                "device_id": "iphone-demo",
+                "ts": "2026-12-27T12:00:00+08:00",
+                "trigger_reason": "geofence_enter",
+                "signals": {
+                    "location.place": {
+                        "status": "ok",
+                        "value": {
+                            "place_name": "医院",
+                            "is_home": False,
+                            "status_note": "搬砖中",
+                        },
+                    }
+                },
+            },
+        )
+        self.assertEqual(code, 200)
+        self.assertTrue(any("（搬砖中）" in e.get("summary", "") for e in r2.get("wake_events", [])))
+
+        # 3) Empty/whitespace status_note is stripped and omitted
+        code, _ = self._req(
+            "POST",
+            "/api/report",
+            {
+                "schema_version": "1.0",
+                "report_id": "rpt-note-003",
+                "device_id": "iphone-demo",
+                "ts": "2026-12-27T14:00:00+08:00",
+                "trigger_reason": "manual",
+                "signals": {
+                    "location.place": {
+                        "status": "ok",
+                        "value": {
+                            "place_name": "家",
+                            "is_home": True,
+                            "status_note": "   ",
+                        },
+                    }
+                },
+            },
+        )
+        self.assertEqual(code, 200)
+        code, summary3 = self._req("GET", "/api/state/summary")
+        self.assertEqual(code, 200)
+        self.assertNotIn("status_note", summary3["signals"]["location.place"]["value"])
+        self.assertNotIn("状态：", summary3["summary_text"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -398,6 +398,7 @@ struct FencePlace: Codable, Identifiable, Hashable {
     var category: String? = nil // "home" | "custom"
     var enabled: Bool = true
     var priority: Int = 1 // 2=高频常驻, 1=普通
+    var statusNote: String? = nil // 到达该位置时的状态描述（如：工作中、护理中）
 
     init(
         id: UUID = UUID(),
@@ -409,7 +410,8 @@ struct FencePlace: Codable, Identifiable, Hashable {
         city: String? = nil,
         category: String? = nil,
         enabled: Bool = true,
-        priority: Int = 1
+        priority: Int = 1,
+        statusNote: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -421,10 +423,11 @@ struct FencePlace: Codable, Identifiable, Hashable {
         self.category = category
         self.enabled = enabled
         self.priority = priority
+        self.statusNote = statusNote
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, latitude, longitude, radiusMeters, isHome, city, category, enabled, priority
+        case id, name, latitude, longitude, radiusMeters, isHome, city, category, enabled, priority, statusNote
     }
 
     init(from decoder: Decoder) throws {
@@ -439,6 +442,7 @@ struct FencePlace: Codable, Identifiable, Hashable {
         category = try c.decodeIfPresent(String.self, forKey: .category)
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         priority = try c.decodeIfPresent(Int.self, forKey: .priority) ?? (isHome ? 2 : 1)
+        statusNote = try c.decodeIfPresent(String.self, forKey: .statusNote)
     }
 }
 

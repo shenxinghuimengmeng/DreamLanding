@@ -289,7 +289,12 @@ struct HomeView: View {
                     Divider().opacity(0.25)
 
                     VStack(alignment: .leading, spacing: 4) {
-                        heroDigestRow(icon: "location.fill", label: "位置", value: collector.currentPlaceLabel)
+                        let placeDisplay: String = {
+                            let label = collector.currentPlaceLabel
+                            let note = collector.currentPlaceStatusNote.trimmingCharacters(in: .whitespacesAndNewlines)
+                            return note.isEmpty ? label : "\(label) · \(note)"
+                        }()
+                        heroDigestRow(icon: "location.fill", label: "位置", value: placeDisplay)
                         if let w = activeSummary?.weather, w.ok {
                             let tempStr = w.temp.map { "\(Int($0.rounded()))°" } ?? "--"
                             let rangeStr = (w.tempMin != nil && w.tempMax != nil)

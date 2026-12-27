@@ -49,6 +49,10 @@ def validate_envelope(payload: Dict[str, Any]) -> Dict[str, Any]:
                             cleaned_val[vk] = round(float(vv), 2)
                     except (TypeError, ValueError):
                         continue
+                elif vk == "status_note":
+                    cleaned_note = str(vv or "").strip()[:60]
+                    if cleaned_note:
+                        cleaned_val[vk] = cleaned_note
                 else:
                     cleaned_val[vk] = vv
             val = cleaned_val
@@ -121,13 +125,15 @@ def _extract_wake_events(
         old_city = str(old_val.get("city") or "").strip()
         new_poi = str(new_val.get("poi") or "").strip()
         new_district = str(new_val.get("district") or "").strip()
+        new_note = str(new_val.get("status_note") or "").strip()
+        note_suffix = f"（{new_note}）" if new_note else ""
 
         if new_place and new_place != old_place:
             if old_val and new_is_home and not old_is_home:
                 events.append({
                     "signal_key": "location.place",
                     "event_type": "arrived_home",
-                    "summary": f"到家了（从{old_place or '外面'}回到家）",
+                    "summary": f"到家了（从{old_place or '外面'}回到家）{note_suffix}",
                     "prev": old_place,
                     "new": new_place,
                 })
@@ -135,7 +141,7 @@ def _extract_wake_events(
                 events.append({
                     "signal_key": "location.place",
                     "event_type": "left_home",
-                    "summary": f"出门了（离开家 -> {new_place}）",
+                    "summary": f"出门了（离开家 -> {new_place}）{note_suffix}",
                     "prev": old_place,
                     "new": new_place,
                 })
@@ -143,7 +149,7 @@ def _extract_wake_events(
                 events.append({
                     "signal_key": "location.place",
                     "event_type": "place_changed",
-                    "summary": f"位置变更：{old_place or '未知'} -> {new_place}",
+                    "summary": f"位置变更：{old_place or '未知'} -> {new_place}{note_suffix}",
                     "prev": old_place,
                     "new": new_place,
                 })
@@ -434,7 +440,11 @@ def build_clean_summary(
         for p in loc_parts:
             if p not in seen:
                 seen.append(p)
-        lines.append(f"位置：{' · '.join(seen) if seen else '未知'}")
+        status_note = str(pv.get("status_note") or "").strip()
+        loc_line = f"位置：{' · '.join(seen) if seen else '未知'}"
+        if status_note:
+            loc_line += f"（状态：{status_note}）"
+        lines.append(loc_line)
     bat_sig = signals.get("device.battery")
     if bat_sig and bat_sig["status"] == "ok" and bat_sig["value"]:
         b = bat_sig["value"]

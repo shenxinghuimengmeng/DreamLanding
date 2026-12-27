@@ -13,6 +13,7 @@ struct SettingsView: View {
     // 常用地点添加弹窗
     @State private var showAddFenceSheet = false
     @State private var newFenceName = ""
+    @State private var newFenceStatusNote = ""
     @State private var newFenceRadius = "200"
     @State private var newFenceIsHome = false
     @State private var newFencePriority = 1
@@ -22,6 +23,7 @@ struct SettingsView: View {
     @State private var editingFenceId: UUID? = nil
     @State private var showEditFenceSheet = false
     @State private var editFenceName = ""
+    @State private var editFenceStatusNote = ""
     @State private var editFenceRadius = "200"
     @State private var editFenceIsHome = false
     @State private var editFencePriority = 1
@@ -169,6 +171,7 @@ struct SettingsView: View {
                                 Button {
                                     editingFenceId = f.id
                                     editFenceName = f.name
+                                    editFenceStatusNote = f.statusNote ?? ""
                                     editFenceRadius = String(Int(f.radiusMeters))
                                     editFenceIsHome = f.isHome
                                     editFencePriority = f.priority
@@ -177,9 +180,10 @@ struct SettingsView: View {
                                 } label: {
                                     VStack(alignment: .leading, spacing: 2) {
                                         let displayName = f.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "未命名地点" : f.name
+                                        let note = (f.statusNote ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                                         Text(f.isHome ? "🏠 \(displayName)" : (f.priority >= 2 ? "⭐️ \(displayName)" : "📍 \(displayName)"))
                                             .foregroundStyle(DreamTheme.inkPrimary)
-                                        Text("感应范围 \(Int(f.radiusMeters))m · \(f.priority >= 2 ? "常驻优先" : "普通") · 点此编辑/删除")
+                                        Text("\(note.isEmpty ? "" : "状态：\(note) · ")感应范围 \(Int(f.radiusMeters))m · \(f.priority >= 2 ? "常驻优先" : "普通") · 点此编辑/删除")
                                             .font(.caption2)
                                             .foregroundStyle(DreamTheme.inkSecondary)
                                     }
@@ -367,6 +371,7 @@ struct SettingsView: View {
                     Form {
                         Section("地点信息") {
                             TextField("地点名称（如 家、公司、健身房）", text: $newFenceName)
+                            TextField("状态描述（可选，如 工作中、护理中）", text: $newFenceStatusNote)
                             TextField("感应范围（米，默认 200）", text: $newFenceRadius)
                                 .keyboardType(.numberPad)
                             Toggle("标记为「家」", isOn: $newFenceIsHome)
@@ -456,6 +461,7 @@ struct SettingsView: View {
                     Form {
                         Section("地点信息") {
                             TextField("地点名称（如：家、公司）", text: $editFenceName)
+                            TextField("状态描述（可选，如 工作中、护理中）", text: $editFenceStatusNote)
                             TextField("感应范围（米，默认 200）", text: $editFenceRadius)
                                 .keyboardType(.numberPad)
                             Toggle("标记为「家」", isOn: $editFenceIsHome)
@@ -660,7 +666,9 @@ struct SettingsView: View {
         let name = editFenceName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { return }
         let radius = max(50, Double(editFenceRadius) ?? config.fences[idx].radiusMeters)
+        let note = editFenceStatusNote.trimmingCharacters(in: .whitespacesAndNewlines)
         config.fences[idx].name = name
+        config.fences[idx].statusNote = note.isEmpty ? nil : note
         config.fences[idx].radiusMeters = radius
         config.fences[idx].isHome = editFenceIsHome
         config.fences[idx].priority = editFenceIsHome ? 2 : editFencePriority
@@ -732,17 +740,20 @@ struct SettingsView: View {
 
     private func addFenceAt(coord: CLLocationCoordinate2D) {
         let radius = Double(newFenceRadius) ?? 200
+        let note = newFenceStatusNote.trimmingCharacters(in: .whitespacesAndNewlines)
         let fence = FencePlace(
             name: newFenceName.trimmingCharacters(in: .whitespaces),
             latitude: coord.latitude,
             longitude: coord.longitude,
             radiusMeters: radius,
             isHome: newFenceIsHome,
-            priority: newFenceIsHome ? 2 : newFencePriority
+            priority: newFenceIsHome ? 2 : newFencePriority,
+            statusNote: note.isEmpty ? nil : note
         )
         config.fences.append(fence)
         collector.updateFencesMonitoring(config.fences)
         newFenceName = ""
+        newFenceStatusNote = ""
         newFenceIsHome = false
         newFencePriority = 1
         testStatus = "已添加常用地点：\(fence.name)"

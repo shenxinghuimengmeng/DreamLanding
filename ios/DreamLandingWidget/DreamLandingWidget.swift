@@ -154,11 +154,18 @@ struct DreamWidgetProvider: TimelineProvider {
             return ("未定位", "未定位")
         }
         let placeName = cleanString(dict["place_name"])
+        let statusNote = cleanString(dict["status_note"])
         let poi = cleanString(dict["poi"])
         let district = cleanString(dict["district"])
         let city = cleanString(dict["city"])
         let isHome = (dict["is_home"] as? Bool) ?? (placeName == "家")
 
+        if !statusNote.isEmpty && !placeName.isEmpty && placeName != "未定位" && placeName != "外出中" {
+            return ("\(placeName) · \(statusNote)", statusNote)
+        }
+        if !statusNote.isEmpty {
+            return (statusNote, statusNote)
+        }
         if !poi.isEmpty && !placeName.isEmpty && placeName != "未定位" && poi != placeName {
             if isHome || placeName != "外出中" {
                 return ("\(poi) · \(placeName)", placeName)
