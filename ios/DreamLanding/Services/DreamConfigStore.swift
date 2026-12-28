@@ -10,6 +10,9 @@ final class DreamConfigStore: ObservableObject {
     @Published var serverURL: String {
         didSet { defaults.set(serverURL, forKey: "dl_server_url") }
     }
+    @Published var homeLANURL: String {
+        didSet { defaults.set(homeLANURL, forKey: "dl_home_lan_url") }
+    }
     @Published var bearerToken: String {
         didSet { defaults.set(bearerToken, forKey: "dl_bearer_token") }
     }
@@ -38,6 +41,7 @@ final class DreamConfigStore: ObservableObject {
     private init() {
         self.defaults = UserDefaults(suiteName: Self.appGroupID) ?? .standard
         self.serverURL = defaults.string(forKey: "dl_server_url") ?? ""
+        self.homeLANURL = defaults.string(forKey: "dl_home_lan_url") ?? ""
         self.bearerToken = defaults.string(forKey: "dl_bearer_token") ?? ""
         self.homeCity = defaults.string(forKey: "dl_home_city") ?? ""
         if defaults.object(forKey: "dl_parcel_notify_enabled") == nil {
@@ -83,12 +87,39 @@ final class DreamConfigStore: ObservableObject {
     }
 
     var normalizedBaseURL: URL? {
-        var raw = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        Self.normalizeURL(serverURL)
+    }
+
+    var effectiveHomeLANURL: URL? {
+        let trimmed = homeLANURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            return Self.normalizeURL(trimmed)
+        }
+        // 未单独填写局域网地址时，若主地址本身就是私有局域网或 .local 地址，自动复用
+        if let base = normalizedBaseURL, let host = base.host?.lowercased(), Self.isLANHost(host) {
+            return base
+        }
+        return nil
+    }
+
+    static func normalizeURL(_ rawInput: String) -> URL? {
+        var raw = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return nil }
         if raw.hasSuffix("/") { raw.removeLast() }
         if !raw.hasPrefix("http://") && !raw.hasPrefix("https://") {
             raw = "http://\(raw)"
         }
         return URL(string: raw)
+    }
+
+    private static func isLANHost(_ host: String) -> Bool {
+        if host.hasSuffix(".local") || host == "localhost" { return true }
+        let parts = host.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 4 else { return false }
+        if parts[0] == 192 && parts[1] == 168 { return true }
+        if parts[0] == 10 { return true }
+        if parts[0] == 172 && (16...31).contains(parts[1]) { return true }
+        return false
     }
 
     func applyConfigImport(rawText: String) -> Bool {
@@ -97,12 +128,14 @@ final class DreamConfigStore: ObservableObject {
            let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
             let items = comps.queryItems ?? []
             if let u = items.first(where: { $0.name == "url" })?.value { serverURL = u }
+            if let l = items.first(where: { $0.name == "lan_url" })?.value { homeLANURL = l }
             if let t = items.first(where: { $0.name == "token" })?.value { bearerToken = t }
             return isConfigured
         }
         if let data = trimmed.data(using: .utf8),
            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             if let u = json["server_url"] as? String ?? json["url"] as? String { serverURL = u }
+            if let l = json["home_lan_url"] as? String ?? json["lan_url"] as? String { homeLANURL = l }
             if let t = json["bearer_token"] as? String ?? json["token"] as? String { bearerToken = t }
             return isConfigured
         }

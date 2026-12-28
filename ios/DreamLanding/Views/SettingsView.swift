@@ -307,6 +307,10 @@ struct SettingsView: View {
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .keyboardType(.URL)
+                        TextField("家庭局域网探测地址（可选，如 http://192.168.x.x:8795）", text: $config.homeLANURL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
                         SecureField("Bearer Token", text: $config.bearerToken)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
@@ -314,6 +318,11 @@ struct SettingsView: View {
                             Button("测试连接") { Task { await testConn() } }
                             Spacer()
                             Button("立即上报一次") { Task { await pushNow() } }
+                        }
+                        if !collector.homeLANProbeStatus.isEmpty {
+                            Text(collector.homeLANProbeStatus)
+                                .font(.caption2)
+                                .foregroundStyle(DreamTheme.inkSecondary)
                         }
                         if !testStatus.isEmpty {
                             Text(testStatus).font(.caption).foregroundStyle(DreamTheme.inkSecondary)

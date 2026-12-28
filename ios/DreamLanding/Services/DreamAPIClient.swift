@@ -63,6 +63,33 @@ final class DreamAPIClient {
         return true
     }
 
+    /// 局域网快速直连探测（验证 service == "dreamlanding"，避免其他 Wi-Fi 同 IP 误判）
+    func probeHomeLAN(baseURL: URL, timeout: TimeInterval = 1.2) async -> Bool {
+        guard let url = URL(string: "/health", relativeTo: baseURL) else { return false }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = timeout
+        cfg.timeoutIntervalForResource = timeout + 0.3
+        cfg.waitsForConnectivity = false
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        let probeSession = URLSession(configuration: cfg)
+        defer { probeSession.invalidateAndCancel() }
+
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+        req.httpMethod = "GET"
+        do {
+            let (data, resp) = try await probeSession.data(for: req)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200 else { return false }
+            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  (json["status"] as? String) == "ok",
+                  (json["service"] as? String) == "dreamlanding" else {
+                return false
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
     func fetchSummary() async throws -> StateSummaryResponse {
         let req = try makeRequest(path: "/api/state/summary")
         let summary = try await perform(req, as: StateSummaryResponse.self)

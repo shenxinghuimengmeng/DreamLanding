@@ -17,6 +17,7 @@ final class SignalCollector: NSObject, ObservableObject {
     @Published var lastSyncAt: String = "尚未同步"
     @Published var activeMonitoredRegionCount: Int = 0
     @Published var latestHealth: HealthSnapshot = HealthSnapshot()
+    @Published var homeLANProbeStatus: String = ""
 
     struct HealthSnapshot: Equatable {
         var steps: Int? = nil
@@ -39,6 +40,12 @@ final class SignalCollector: NSObject, ObservableObject {
     private let healthStore = HKHealthStore()
     private let pathMonitor = NWPathMonitor()
     private var currentNetworkType: String = "unknown"
+    private var lastProbedWiFiFingerprint: String?
+    private var lastProbedLANURLString: String?
+    private var hasProbedCurrentWiFi: Bool = false
+    private var isHomeLANReachable: Bool = false
+    private var networkDebounceTask: Task<Void, Never>?
+    private var homeLANProbeTask: Task<Bool, Never>?
     private var lastLocation: CLLocation?
     private var lastReportedLocation: CLLocation?
     private var lastAutoReportAt: Date?
@@ -87,11 +94,135 @@ final class SignalCollector: NSObject, ObservableObject {
             } else {
                 kind = "other"
             }
+            let gatewaySig = path.gateways.map { "\($0)" }.sorted().joined(separator: ",")
             Task { @MainActor in
-                self?.currentNetworkType = kind
+                self?.handleNetworkTypeChange(kind, gatewaySignature: gatewaySig)
             }
         }
         pathMonitor.start(queue: DispatchQueue(label: "dl.netmon"))
+    }
+
+    private static func currentWiFiIPv4() -> String {
+        var addrList: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&addrList) == 0, let first = addrList else { return "" }
+        defer { freeifaddrs(addrList) }
+
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = ptr {
+            defer { ptr = current.pointee.ifa_next }
+            guard let addr = current.pointee.ifa_addr else { continue }
+            guard addr.pointee.sa_family == UInt8(AF_INET) else { continue }
+            let name = String(cString: current.pointee.ifa_name)
+            guard name == "en0" else { continue }
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                return String(cString: host)
+            }
+        }
+        return ""
+    }
+
+    private static func makeWiFiFingerprint(gatewaySignature: String) -> String {
+        let ip = currentWiFiIPv4()
+        let gw = gatewaySignature.isEmpty ? "none" : gatewaySignature
+        let ipPart = ip.isEmpty ? "none" : ip
+        return "gw:\(gw)|ip:\(ipPart)"
+    }
+
+    private func handleNetworkTypeChange(_ kind: String, gatewaySignature: String = "") {
+        let prevKind = currentNetworkType
+        currentNetworkType = kind
+
+        if kind != "wifi" {
+            lastProbedWiFiFingerprint = nil
+            lastProbedLANURLString = nil
+            hasProbedCurrentWiFi = false
+            isHomeLANReachable = false
+            homeLANProbeStatus = (DreamConfigStore.shared.effectiveHomeLANURL != nil) ? "非 Wi-Fi 环境，未探测家庭局域网" : ""
+            guard prevKind != kind else { return }
+            networkDebounceTask?.cancel()
+            networkDebounceTask = Task {
+                try? await Task.sleep(for: .milliseconds(800))
+                guard !Task.isCancelled else { return }
+                guard DreamConfigStore.shared.isConfigured else { return }
+                if prevKind != "unknown" && kind != "offline" {
+                    try? await self.buildAndSendReport(triggerReason: "network_change")
+                }
+            }
+            return
+        }
+
+        let currentFP = Self.makeWiFiFingerprint(gatewaySignature: gatewaySignature)
+        let currentLANURL = DreamConfigStore.shared.effectiveHomeLANURL?.absoluteString
+        let sameWiFi = (prevKind == "wifi")
+            && hasProbedCurrentWiFi
+            && (lastProbedWiFiFingerprint == currentFP)
+            && (lastProbedLANURLString == currentLANURL)
+        guard !sameWiFi else { return }
+
+        networkDebounceTask?.cancel()
+        networkDebounceTask = Task {
+            try? await Task.sleep(for: .milliseconds(800))
+            guard !Task.isCancelled else { return }
+            guard DreamConfigStore.shared.isConfigured else { return }
+            guard self.currentEffectiveNetworkType() == "wifi" else { return }
+            let stableFP = Self.makeWiFiFingerprint(gatewaySignature: gatewaySignature)
+            let stableLANURL = DreamConfigStore.shared.effectiveHomeLANURL?.absoluteString
+            if self.hasProbedCurrentWiFi
+                && self.lastProbedWiFiFingerprint == stableFP
+                && self.lastProbedLANURLString == stableLANURL {
+                return
+            }
+            _ = await self.refreshHomeLANReachability(force: true, wifiFingerprint: stableFP)
+            // 首次初始化 unknown -> wifi 不抢跑，仅在真实网络/Wi-Fi 切换时触发上报
+            if prevKind != "unknown" {
+                try? await self.buildAndSendReport(triggerReason: "network_change")
+            }
+        }
+    }
+
+    @discardableResult
+    func refreshHomeLANReachability(force: Bool = false, wifiFingerprint: String? = nil) async -> Bool {
+        guard currentEffectiveNetworkType() == "wifi" else {
+            isHomeLANReachable = false
+            hasProbedCurrentWiFi = false
+            lastProbedWiFiFingerprint = nil
+            lastProbedLANURLString = nil
+            homeLANProbeStatus = (DreamConfigStore.shared.effectiveHomeLANURL != nil) ? "非 Wi-Fi 环境，未探测家庭局域网" : ""
+            return false
+        }
+        guard let lanURL = DreamConfigStore.shared.effectiveHomeLANURL else {
+            isHomeLANReachable = false
+            hasProbedCurrentWiFi = false
+            lastProbedLANURLString = nil
+            homeLANProbeStatus = ""
+            return false
+        }
+        let lanURLStr = lanURL.absoluteString
+        if !force && hasProbedCurrentWiFi && lastProbedLANURLString == lanURLStr {
+            return isHomeLANReachable
+        }
+        if let existing = homeLANProbeTask {
+            return await existing.value
+        }
+        let task = Task<Bool, Never> {
+            await DreamAPIClient.shared.probeHomeLAN(baseURL: lanURL)
+        }
+        homeLANProbeTask = task
+        let ok = await task.value
+        homeLANProbeTask = nil
+        hasProbedCurrentWiFi = true
+        lastProbedLANURLString = lanURLStr
+        if let fp = wifiFingerprint {
+            lastProbedWiFiFingerprint = fp
+        } else {
+            lastProbedWiFiFingerprint = Self.makeWiFiFingerprint(
+                gatewaySignature: pathMonitor.currentPath.gateways.map { "\($0)" }.sorted().joined(separator: ",")
+            )
+        }
+        isHomeLANReachable = ok
+        homeLANProbeStatus = ok ? "当前 Wi-Fi 已确认在家（\(lanURL.host ?? "LAN")）" : "当前 Wi-Fi 未检测到家庭局域网服务端"
+        return ok
     }
 
     func requestLocationPermission() {
@@ -112,12 +243,15 @@ final class SignalCollector: NSObject, ObservableObject {
         }
         lastAutoReportAt = Date()
         Task {
-            // 最多等待 2.4 秒让刚发起的定位回调先回来，避免刚回家连上 Wi-Fi 时拿旧坐标上报
-            let deadline = Date().addingTimeInterval(2.4)
-            while Date() < deadline {
-                try? await Task.sleep(for: .milliseconds(200))
-                if let ts = self.lastLocation?.timestamp, ts != prevTimestamp {
-                    break
+            let lanOK = await self.refreshHomeLANReachability(force: false)
+            if !lanOK {
+                // 最多等待 2.4 秒让刚发起的定位回调先回来，避免刚回家连上 Wi-Fi 时拿旧坐标上报
+                let deadline = Date().addingTimeInterval(2.4)
+                while Date() < deadline {
+                    try? await Task.sleep(for: .milliseconds(200))
+                    if let ts = self.lastLocation?.timestamp, ts != prevTimestamp {
+                        break
+                    }
                 }
             }
             try? await self.buildAndSendReport(triggerReason: "app_active")
@@ -264,6 +398,7 @@ final class SignalCollector: NSObject, ObservableObject {
         default: batteryStateStr = "unknown"
         }
 
+        _ = await refreshHomeLANReachability(force: triggerReason == "manual")
         let placeInfo = resolvePlaceSemantic()
         let healthSnap = await refreshHealthSnapshot()
         let steps = healthSnap.steps.map(Double.init)
@@ -456,6 +591,20 @@ final class SignalCollector: NSObject, ObservableObject {
     }
 
     private func resolvePlaceSemantic() -> (status: String, name: String, isHome: Bool, statusNote: String) {
+        let isOnWiFi = (currentEffectiveNetworkType() == "wifi")
+        if isOnWiFi && isHomeLANReachable {
+            if let homeFence = DreamConfigStore.shared.fences.first(where: { $0.enabled && $0.isHome }) {
+                let note = (homeFence.statusNote ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                currentPlaceLabel = homeFence.name
+                currentPlaceStatusNote = note
+                recordConfirmedHome(homeFence.id)
+                return ("ok", homeFence.name, true, note)
+            }
+            currentPlaceLabel = "家"
+            currentPlaceStatusNote = ""
+            return ("ok", "家", true, "")
+        }
+
         guard let loc = lastLocation ?? locationManager.location else {
             currentPlaceStatusNote = ""
             return ("no_data", "未定位", false, "")
@@ -467,7 +616,6 @@ final class SignalCollector: NSObject, ObservableObject {
                 return a.radiusMeters < b.radiusMeters
             }
         let accuracy = max(0, loc.horizontalAccuracy)
-        let isOnWiFi = (currentEffectiveNetworkType() == "wifi")
 
         // 1) 严格围栏半径优先匹配（防止误把其他已设围栏判成家）
         for f in fences {

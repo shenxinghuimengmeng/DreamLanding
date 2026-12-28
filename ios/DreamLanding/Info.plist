@@ -44,6 +44,10 @@
 	<string>用于将你在 DreamLanding 中记录的生理期同步写回 iPhone「健康」App。</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>用于连接局域网或 Tailscale 中的 Mac 服务端。</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_http._tcp</string>
+	</array>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
 	<string>用于在后台通过本地围栏与显著位置变化识别「家」及自定义地点标签，原始经纬度不会上传。</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
