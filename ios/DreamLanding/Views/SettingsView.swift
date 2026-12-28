@@ -107,6 +107,7 @@ struct SettingsView: View {
                                 collector.requestLocationPermission()
                             }
                         }
+                        .buttonStyle(.bordered)
                         Button("授权健康数据（步数 / 心率 / 睡眠 / 运动 / 经期）") {
                             if collector.healthAuthorized {
                                 showInfo("已获得健康权限", "健康数据权限已就绪，无需重复授权。")
@@ -117,6 +118,7 @@ struct SettingsView: View {
                                 }
                             }
                         }
+                        .buttonStyle(.bordered)
                         Button("授权日历（今日日程同步）") {
                             if isCalendarAuthorized {
                                 showInfo("已获得日历权限", "日历权限已就绪，无需重复授权。")
@@ -137,6 +139,7 @@ struct SettingsView: View {
                                 }
                             }
                         }
+                        .buttonStyle(.bordered)
                         Toggle("灵动岛 / 实时活动", isOn: $config.liveActivityEnabled)
                             .onChange(of: config.liveActivityEnabled) { _, isOn in
                                 if isOn {
@@ -153,6 +156,7 @@ struct SettingsView: View {
                             let msg = LiveActivityManager.shared.startOrUpdate(with: state, allowCreate: true)
                             showInfo(msg.contains("✓") ? "刷新成功" : "刷新失败", msg)
                         }
+                        .buttonStyle(.bordered)
                         .disabled(!config.liveActivityEnabled)
                     }
 
@@ -183,22 +187,21 @@ struct SettingsView: View {
 
                         ForEach($config.fences) { $f in
                             HStack(spacing: 8) {
-                                Button {
-                                    editingFence = f
-                                } label: {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        let displayName = f.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "未命名地点" : f.name
-                                        let note = (f.statusNote ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                                        Text(f.isHome ? "🏠 \(displayName)" : (f.priority >= 2 ? "⭐️ \(displayName)" : "📍 \(displayName)"))
-                                            .foregroundStyle(DreamTheme.inkPrimary)
-                                        Text("\(note.isEmpty ? "" : "状态：\(note) · ")感应范围 \(Int(f.radiusMeters))m · \(f.priority >= 2 ? "常驻优先" : "普通") · 点此编辑/删除")
-                                            .font(.caption2)
-                                            .foregroundStyle(DreamTheme.inkSecondary)
-                                    }
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .contentShape(Rectangle())
+                                VStack(alignment: .leading, spacing: 2) {
+                                    let displayName = f.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "未命名地点" : f.name
+                                    let note = (f.statusNote ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                                    Text(f.isHome ? "🏠 \(displayName)" : (f.priority >= 2 ? "⭐️ \(displayName)" : "📍 \(displayName)"))
+                                        .foregroundStyle(DreamTheme.inkPrimary)
+                                    Text("\(note.isEmpty ? "" : "状态：\(note) · ")感应范围 \(Int(f.radiusMeters))m · \(f.priority >= 2 ? "常驻优先" : "普通")")
+                                        .font(.caption2)
+                                        .foregroundStyle(DreamTheme.inkSecondary)
                                 }
-                                .buttonStyle(.plain)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                Button("编辑") {
+                                    editingFence = f
+                                }
+                                .font(.caption2.weight(.semibold))
+                                .buttonStyle(.bordered)
                                 Button(f.priority >= 2 ? "优先" : "普通") {
                                     f.priority = f.priority >= 2 ? 1 : 2
                                     collector.updateFencesMonitoring(config.fences)
@@ -226,6 +229,7 @@ struct SettingsView: View {
                             Label("添加常用地点", systemImage: "plus.circle.fill")
                                 .font(.subheadline.weight(.semibold))
                         }
+                        .buttonStyle(.bordered)
                     } header: {
                         Text("常用地点（家 / 公司 / 常去处）")
                     }
@@ -241,20 +245,19 @@ struct SettingsView: View {
                         }
                         ForEach(stationFences, id: \.id) { f in
                             HStack {
-                                Button {
-                                    editingStation = f
-                                } label: {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(f.name)
-                                            .foregroundStyle(DreamTheme.inkPrimary)
-                                        Text("提醒范围 \(Int(f.radiusMeters))m · 点此编辑/删除")
-                                            .font(.caption2)
-                                            .foregroundStyle(DreamTheme.inkSecondary)
-                                    }
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .contentShape(Rectangle())
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(f.name)
+                                        .foregroundStyle(DreamTheme.inkPrimary)
+                                    Text("提醒范围 \(Int(f.radiusMeters))m")
+                                        .font(.caption2)
+                                        .foregroundStyle(DreamTheme.inkSecondary)
                                 }
-                                .buttonStyle(.plain)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                Button("编辑") {
+                                    editingStation = f
+                                }
+                                .font(.caption2.weight(.semibold))
+                                .buttonStyle(.bordered)
                                 Toggle("", isOn: Binding(
                                     get: { f.enabled },
                                     set: { v in Task { await setStationEnabled(f, v) } }
@@ -275,9 +278,11 @@ struct SettingsView: View {
                                 Label("添加快递驿站", systemImage: "plus.circle.fill")
                                     .font(.subheadline.weight(.semibold))
                             }
+                            .buttonStyle(.bordered)
                             Spacer()
                             Button("刷新列表") { Task { await loadStations() } }
                                 .font(.caption)
+                                .buttonStyle(.bordered)
                         }
                     } header: {
                         Text("快递驿站提醒")
@@ -301,12 +306,14 @@ struct SettingsView: View {
                             Button("测试短信入库") {
                                 Task { await testSmsIngest() }
                             }
+                            .buttonStyle(.bordered)
                             .disabled(smsTestText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !config.isConfigured)
                             Spacer()
                             Button("刷新守护状态") {
                                 Task { await loadSmsStatus() }
                             }
                             .font(.caption)
+                            .buttonStyle(.bordered)
                         }
                         if let smsTestResult {
                             Text(smsTestResult)
@@ -342,17 +349,18 @@ struct SettingsView: View {
                             .autocorrectionDisabled()
                         HStack {
                             Button("测试连接") { Task { await testConn() } }
+                                .buttonStyle(.bordered)
                             Spacer()
                             Button("立即上报一次") { Task { await pushNow() } }
+                                .buttonStyle(.bordered)
                         }
                         HStack {
                             Button("保存修改") { saveConfigDraft() }
-                                .disabled(!hasConfigChanges)
-                            Spacer()
-                            Button("还原") { revokeConfigDraft() }
+                                .buttonStyle(.borderedProminent)
                                 .disabled(!hasConfigChanges)
                             Spacer()
                             Button("恢复已保存的值") { syncConfigDraft() }
+                                .buttonStyle(.bordered)
                                 .disabled(!hasConfigChanges)
                         }
                         .font(.subheadline)
@@ -375,6 +383,7 @@ struct SettingsView: View {
                             testStatus = ok ? "配置已导入" : "无法解析，请检查格式"
                             if ok { importText = "" }
                         }
+                        .buttonStyle(.bordered)
                     }
 
                     Section("设备标识") {
@@ -410,6 +419,7 @@ struct SettingsView: View {
                                 addFenceHere()
                                 showAddFenceSheet = false
                             }
+                            .buttonStyle(.borderedProminent)
                             .disabled(newFenceName.trimmingCharacters(in: .whitespaces).isEmpty)
 
                             Button("🗺️ 在地图上搜地址 / 选点添加") {
@@ -418,6 +428,7 @@ struct SettingsView: View {
                                     showFenceMapPicker = true
                                 }
                             }
+                            .buttonStyle(.bordered)
                             .disabled(newFenceName.trimmingCharacters(in: .whitespaces).isEmpty)
                         }
                     }
@@ -445,6 +456,7 @@ struct SettingsView: View {
                                     showAddStationSheet = false
                                 }
                             }
+                            .buttonStyle(.borderedProminent)
                             .disabled(stationBusy || newStationName.trimmingCharacters(in: .whitespaces).isEmpty)
 
                             Button("🗺️ 在地图上选驿站位置") {
@@ -453,6 +465,7 @@ struct SettingsView: View {
                                     showStationMapPicker = true
                                 }
                             }
+                            .buttonStyle(.bordered)
                             .disabled(stationBusy || newStationName.trimmingCharacters(in: .whitespaces).isEmpty)
                         }
                     }
@@ -726,11 +739,6 @@ struct SettingsView: View {
         flashToast("已保存 ✓")
     }
 
-    private func revokeConfigDraft() {
-        syncConfigDraft()
-        flashToast("已还原，未保存")
-    }
-
     private func testConn() async {
         do {
             _ = try await DreamAPIClient.shared.checkHealth()
@@ -990,18 +998,22 @@ private struct EditFenceSheet: View {
                             coord = c
                         }
                     }
+                    .buttonStyle(.bordered)
                     Button("在地图上重新选点") {
                         showMapPicker = true
                     }
+                    .buttonStyle(.bordered)
                 }
                 Section {
                     Button("保存修改") {
                         onSave(name, statusNote, radius, isHome, priority, coord)
                     }
+                    .buttonStyle(.borderedProminent)
                     .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !hasChanges)
                     Button("删除这个地点", role: .destructive) {
                         onDelete()
                     }
+                    .buttonStyle(.bordered)
                 }
             }
             .navigationTitle("编辑常用地点")
@@ -1067,10 +1079,12 @@ private struct EditStationSheet: View {
                     Button("保存修改") {
                         onSave(name, radius)
                     }
+                    .buttonStyle(.borderedProminent)
                     .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy || !hasChanges)
                     Button("删除这个驿站", role: .destructive) {
                         onDelete()
                     }
+                    .buttonStyle(.bordered)
                 }
             }
             .navigationTitle("编辑快递驿站")
