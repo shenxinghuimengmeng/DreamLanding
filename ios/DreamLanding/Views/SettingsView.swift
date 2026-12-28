@@ -1,6 +1,7 @@
 import SwiftUI
 import MapKit
 import CoreLocation
+import EventKit
 
 struct SettingsView: View {
     var onBackHome: (() -> Void)? = nil
@@ -9,6 +10,17 @@ struct SettingsView: View {
 
     @State private var testStatus = ""
     @State private var importText = ""
+
+    // 交互反馈：统一提示弹窗 + 保存成功 toast
+    @State private var infoAlertTitle = ""
+    @State private var infoAlertMessage = ""
+    @State private var showInfoAlert = false
+    @State private var toastText: String? = nil
+
+    // 服务端配置草稿：改完点「保存」才生效，点「还原」可撤回
+    @State private var draftServerURL = ""
+    @State private var draftHomeLANURL = ""
+    @State private var draftBearerToken = ""
 
     // 常用地点添加弹窗
     @State private var showAddFenceSheet = false
@@ -89,27 +101,39 @@ struct SettingsView: View {
                                 .foregroundStyle(DreamTheme.inkSecondary)
                         }
                         Button("授权位置（后台感知地点变化）") {
-                            collector.requestLocationPermission()
+                            if isLocationAuthorized {
+                                showInfo("已获得位置权限", "位置权限已就绪，无需重复授权。")
+                            } else {
+                                collector.requestLocationPermission()
+                            }
                         }
                         Button("授权健康数据（步数 / 心率 / 睡眠 / 运动 / 经期）") {
-                            Task {
-                                let ok = await collector.requestHealthPermission()
-                                testStatus = ok ? "健康权限（含运动与经期同步）已就绪" : "健康权限未授予或不可用"
+                            if collector.healthAuthorized {
+                                showInfo("已获得健康权限", "健康数据权限已就绪，无需重复授权。")
+                            } else {
+                                Task {
+                                    let ok = await collector.requestHealthPermission()
+                                    testStatus = ok ? "健康权限（含运动与经期同步）已就绪" : "健康权限未授予或不可用"
+                                }
                             }
                         }
                         Button("授权日历（今日日程同步）") {
-                            Task {
-                                let ok = await collector.requestCalendarPermission()
-                                if ok {
-                                    testStatus = "日历权限已就绪，正在同步..."
-                                    do {
-                                        try await collector.buildAndSendReport(triggerReason: "manual")
-                                        testStatus = "日历权限已就绪并完成同步 ✓"
-                                    } catch {
-                                        testStatus = "日历权限已就绪，同步失败：\(error.localizedDescription)"
+                            if isCalendarAuthorized {
+                                showInfo("已获得日历权限", "日历权限已就绪，无需重复授权。")
+                            } else {
+                                Task {
+                                    let ok = await collector.requestCalendarPermission()
+                                    if ok {
+                                        testStatus = "日历权限已就绪，正在同步..."
+                                        do {
+                                            try await collector.buildAndSendReport(triggerReason: "manual")
+                                            testStatus = "日历权限已就绪并完成同步 ✓"
+                                        } catch {
+                                            testStatus = "日历权限已就绪，同步失败：\(error.localizedDescription)"
+                                        }
+                                    } else {
+                                        testStatus = "日历权限未授予或不可用"
                                     }
-                                } else {
-                                    testStatus = "日历权限未授予或不可用"
                                 }
                             }
                         }
@@ -117,15 +141,17 @@ struct SettingsView: View {
                             .onChange(of: config.liveActivityEnabled) { _, isOn in
                                 if isOn {
                                     let state = config.cachedSummary.map(LiveActivityManager.makeState(from:)) ?? LiveActivityManager.placeholderState()
-                                    testStatus = LiveActivityManager.shared.startOrUpdate(with: state, allowCreate: true)
+                                    let msg = LiveActivityManager.shared.startOrUpdate(with: state, allowCreate: true)
+                                    showInfo(msg.contains("✓") ? "灵动岛已开启" : "灵动岛开启失败", msg)
                                 } else {
                                     LiveActivityManager.shared.stop()
-                                    testStatus = "灵动岛已关闭"
+                                    showInfo("灵动岛已关闭", "已停止当前实时活动。")
                                 }
                             }
                         Button("立即开启 / 刷新灵动岛") {
                             let state = config.cachedSummary.map(LiveActivityManager.makeState(from:)) ?? LiveActivityManager.placeholderState()
-                            testStatus = LiveActivityManager.shared.startOrUpdate(with: state, allowCreate: true)
+                            let msg = LiveActivityManager.shared.startOrUpdate(with: state, allowCreate: true)
+                            showInfo(msg.contains("✓") ? "刷新成功" : "刷新失败", msg)
                         }
                         .disabled(!config.liveActivityEnabled)
                     }
@@ -303,15 +329,15 @@ struct SettingsView: View {
                     }
 
                     Section("连接 Mac 服务端") {
-                        TextField("Server URL（如 http://100.x.x.x:8795）", text: $config.serverURL)
+                        TextField("Server URL（如 http://100.x.x.x:8795）", text: $draftServerURL)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .keyboardType(.URL)
-                        TextField("家庭局域网探测地址（可选，如 http://192.168.x.x:8795）", text: $config.homeLANURL)
+                        TextField("家庭局域网探测地址（可选，如 http://192.168.x.x:8795）", text: $draftHomeLANURL)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .keyboardType(.URL)
-                        SecureField("Bearer Token", text: $config.bearerToken)
+                        SecureField("Bearer Token", text: $draftBearerToken)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                         HStack {
@@ -319,6 +345,17 @@ struct SettingsView: View {
                             Spacer()
                             Button("立即上报一次") { Task { await pushNow() } }
                         }
+                        HStack {
+                            Button("保存修改") { saveConfigDraft() }
+                                .disabled(!hasConfigChanges)
+                            Spacer()
+                            Button("还原") { revokeConfigDraft() }
+                                .disabled(!hasConfigChanges)
+                            Spacer()
+                            Button("恢复已保存的值") { syncConfigDraft() }
+                                .disabled(!hasConfigChanges)
+                        }
+                        .font(.subheadline)
                         if !collector.homeLANProbeStatus.isEmpty {
                             Text(collector.homeLANProbeStatus)
                                 .font(.caption2)
@@ -477,6 +514,25 @@ struct SettingsView: View {
                     }
                 )
             }
+            .alert(infoAlertTitle, isPresented: $showInfoAlert) {
+                Button("确定", role: .cancel) { }
+            } message: {
+                Text(infoAlertMessage)
+            }
+            .overlay(alignment: .bottom) {
+                if let t = toastText {
+                    Text(t)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .background(Capsule().fill(DreamTheme.inkPrimary.opacity(0.92)))
+                        .padding(.bottom, 28)
+                        .transition(.opacity)
+                        .allowsHitTesting(false)
+                }
+            }
+            .onAppear { syncConfigDraft() }
         }
     }
 
@@ -549,8 +605,10 @@ struct SettingsView: View {
             stationFences.removeAll { $0.id == f.id }
             config.stationFences.removeAll { $0.serverId == f.id || $0.stationName == f.name }
             collector.updateFencesMonitoring(config.fences)
+            flashToast("已删除驿站")
         } catch {
             stationError = "删除失败：\(error.localizedDescription)"
+            flashToast("删除失败：\(error.localizedDescription)")
         }
     }
 
@@ -578,8 +636,10 @@ struct SettingsView: View {
             }
             editingStation = nil
             testStatus = "已更新驿站：\(updated.name)"
+            flashToast("已保存修改 ✓")
         } catch {
             stationError = "更新失败：\(error.localizedDescription)"
+            flashToast("保存失败：\(error.localizedDescription)")
         }
     }
 
@@ -612,6 +672,7 @@ struct SettingsView: View {
         collector.updateFencesMonitoring(config.fences)
         editingFence = nil
         testStatus = "已更新地点：\(name)"
+        flashToast("已保存修改 ✓")
     }
 
     private func deleteEditingFence(fenceId: UUID) {
@@ -619,6 +680,55 @@ struct SettingsView: View {
         collector.updateFencesMonitoring(config.fences)
         editingFence = nil
         testStatus = "已删除常用地点"
+        flashToast("已删除地点")
+    }
+
+    // MARK: - 交互反馈辅助
+    private var isLocationAuthorized: Bool {
+        collector.locationStatus == .authorizedAlways || collector.locationStatus == .authorizedWhenInUse
+    }
+
+    private var isCalendarAuthorized: Bool {
+        let st = EKEventStore.authorizationStatus(for: .event)
+        return st == .fullAccess || st == .authorized
+    }
+
+    private func showInfo(_ title: String, _ message: String = "") {
+        infoAlertTitle = title
+        infoAlertMessage = message
+        showInfoAlert = true
+    }
+
+    private func flashToast(_ text: String) {
+        toastText = text
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+            if toastText == text { toastText = nil }
+        }
+    }
+
+    private var hasConfigChanges: Bool {
+        draftServerURL != config.serverURL
+            || draftHomeLANURL != config.homeLANURL
+            || draftBearerToken != config.bearerToken
+    }
+
+    private func syncConfigDraft() {
+        draftServerURL = config.serverURL
+        draftHomeLANURL = config.homeLANURL
+        draftBearerToken = config.bearerToken
+    }
+
+    private func saveConfigDraft() {
+        config.serverURL = draftServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        config.homeLANURL = draftHomeLANURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        config.bearerToken = draftBearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        syncConfigDraft()
+        flashToast("已保存 ✓")
+    }
+
+    private func revokeConfigDraft() {
+        syncConfigDraft()
+        flashToast("已还原，未保存")
     }
 
     private func testConn() async {
@@ -811,6 +921,26 @@ private struct EditFenceSheet: View {
     @State private var coord: CLLocationCoordinate2D?
     @State private var showMapPicker = false
 
+    // 初始值快照：没有改动时「保存修改」保持灰
+    private let origName: String
+    private let origNote: String
+    private let origRadius: String
+    private let origIsHome: Bool
+    private let origPriority: Int
+    private let origLat: Double
+    private let origLon: Double
+
+    private var hasChanges: Bool {
+        name.trimmingCharacters(in: .whitespacesAndNewlines) != origName
+            || statusNote.trimmingCharacters(in: .whitespacesAndNewlines) != origNote
+            || radius.trimmingCharacters(in: .whitespaces) != origRadius
+            || isHome != origIsHome
+            || priority != origPriority
+            || { if let c = coord {
+                return abs(c.latitude - origLat) > 1e-7 || abs(c.longitude - origLon) > 1e-7
+            } else { return false } }()
+    }
+
     init(
         fence: FencePlace,
         currentCoordinate: @escaping () -> CLLocationCoordinate2D?,
@@ -820,6 +950,13 @@ private struct EditFenceSheet: View {
         self.currentCoordinate = currentCoordinate
         self.onSave = onSave
         self.onDelete = onDelete
+        self.origName = fence.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.origNote = (fence.statusNote ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        self.origRadius = String(Int(fence.radiusMeters))
+        self.origIsHome = fence.isHome
+        self.origPriority = fence.priority
+        self.origLat = fence.latitude
+        self.origLon = fence.longitude
         _name = State(initialValue: fence.name)
         _statusNote = State(initialValue: fence.statusNote ?? "")
         _radius = State(initialValue: String(Int(fence.radiusMeters)))
@@ -861,7 +998,7 @@ private struct EditFenceSheet: View {
                     Button("保存修改") {
                         onSave(name, statusNote, radius, isHome, priority, coord)
                     }
-                    .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !hasChanges)
                     Button("删除这个地点", role: .destructive) {
                         onDelete()
                     }
@@ -895,6 +1032,14 @@ private struct EditStationSheet: View {
     @State private var name: String
     @State private var radius: String
 
+    private let origName: String
+    private let origRadius: String
+
+    private var hasChanges: Bool {
+        name.trimmingCharacters(in: .whitespacesAndNewlines) != origName
+            || radius.trimmingCharacters(in: .whitespaces) != origRadius
+    }
+
     init(
         station: StationFence.ServerRecord,
         busy: Bool,
@@ -904,6 +1049,8 @@ private struct EditStationSheet: View {
         self.busy = busy
         self.onSave = onSave
         self.onDelete = onDelete
+        self.origName = station.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.origRadius = String(Int(station.radiusMeters))
         _name = State(initialValue: station.name)
         _radius = State(initialValue: String(Int(station.radiusMeters)))
     }
@@ -920,7 +1067,7 @@ private struct EditStationSheet: View {
                     Button("保存修改") {
                         onSave(name, radius)
                     }
-                    .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy)
+                    .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy || !hasChanges)
                     Button("删除这个驿站", role: .destructive) {
                         onDelete()
                     }
