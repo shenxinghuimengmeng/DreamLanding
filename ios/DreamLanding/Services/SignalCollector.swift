@@ -100,10 +100,11 @@ final class SignalCollector: NSObject, ObservableObject {
         locationManager.requestLocation()
     }
 
-    /// App 回到前台时静默刷新围栏与节流上报
+    /// App 回到前台时静默刷新围栏与节流上报（短等新定位回调，避免拿旧坐标抢跑误判外出）
     func handleAppDidBecomeActive() {
         configureBackgroundLocationIfAvailable()
         updateFencesMonitoring(DreamConfigStore.shared.fences)
+        let prevTimestamp = lastLocation?.timestamp
         locationManager.requestLocation()
         guard DreamConfigStore.shared.isConfigured else { return }
         if let last = lastAutoReportAt, Date().timeIntervalSince(last) < 90 {
@@ -111,6 +112,14 @@ final class SignalCollector: NSObject, ObservableObject {
         }
         lastAutoReportAt = Date()
         Task {
+            // 最多等待 2.4 秒让刚发起的定位回调先回来，避免刚回家连上 Wi-Fi 时拿旧坐标上报
+            let deadline = Date().addingTimeInterval(2.4)
+            while Date() < deadline {
+                try? await Task.sleep(for: .milliseconds(200))
+                if let ts = self.lastLocation?.timestamp, ts != prevTimestamp {
+                    break
+                }
+            }
             try? await self.buildAndSendReport(triggerReason: "app_active")
         }
     }

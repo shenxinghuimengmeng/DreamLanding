@@ -19,7 +19,14 @@ struct HomeView: View {
     @State private var isLoading = false
     @State private var errorMsg: String?
     @State private var toastMsg: String?
+    @State private var refreshStatus: RefreshStatus?
+    @State private var refreshStatusTask: Task<Void, Never>?
     @State private var pokeBounce = false
+
+    private enum RefreshStatus: Equatable {
+        case success
+        case failure
+    }
     @State private var pokeBubbleText: String?
     @State private var pokeIndex = 0
     @State private var isHeroExpanded = false
@@ -142,6 +149,14 @@ struct HomeView: View {
                             .progressViewStyle(.circular)
                             .tint(DreamTheme.inkPrimary)
                             .scaleEffect(0.85)
+                    } else if refreshStatus == .success {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(DreamTheme.sageGreen)
+                    } else if refreshStatus == .failure {
+                        Image(systemName: "exclamationmark")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(DreamTheme.terracotta)
                     } else {
                         Image(systemName: "arrow.clockwise")
                             .font(.system(size: 15, weight: .semibold))
@@ -151,7 +166,14 @@ struct HomeView: View {
                 .frame(width: 40, height: 40)
                 .background(DreamTheme.cardBackground)
                 .clipShape(Circle())
-                .overlay(Circle().stroke(DreamTheme.inkBorder, lineWidth: 1))
+                .overlay(
+                    Circle().stroke(
+                        refreshStatus == .success ? DreamTheme.sageGreen.opacity(0.6) :
+                        refreshStatus == .failure ? DreamTheme.terracotta.opacity(0.6) :
+                        DreamTheme.inkBorder,
+                        lineWidth: 1
+                    )
+                )
             }
             .disabled(isLoading)
         }
@@ -216,18 +238,43 @@ struct HomeView: View {
 
                     Spacer(minLength: 4)
 
-                    Button {
-                        Task { await refreshAll() }
-                    } label: {
-                        Text(pendingCount > 0 ? "待取 \(pendingCount) 件" : "同步状态")
+                    HStack(spacing: 8) {
+                        Button {
+                            Task { await refreshAll() }
+                        } label: {
+                            HStack(spacing: 4) {
+                                if isLoading {
+                                    ProgressView()
+                                        .progressViewStyle(.circular)
+                                        .tint(DreamTheme.pillDarkFg)
+                                        .scaleEffect(0.7)
+                                } else if refreshStatus == .success {
+                                    Image(systemName: "checkmark")
+                                        .font(.caption2.weight(.bold))
+                                } else if refreshStatus == .failure {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .font(.caption2.weight(.bold))
+                                }
+                                Text(
+                                    isLoading ? "同步中…" :
+                                    refreshStatus == .success ? "已刷新" :
+                                    refreshStatus == .failure ? "刷新失败" :
+                                    (pendingCount > 0 ? "待取 \(pendingCount) 件" : "同步状态")
+                                )
+                            }
                             .font(.caption.weight(.bold))
                             .foregroundStyle(DreamTheme.pillDarkFg)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 8)
-                            .background(DreamTheme.pillDarkBg)
+                            .background(
+                                refreshStatus == .success ? DreamTheme.sageGreen :
+                                refreshStatus == .failure ? DreamTheme.terracotta :
+                                DreamTheme.pillDarkBg
+                            )
                             .clipShape(Capsule())
+                        }
+                        .disabled(!config.isConfigured || isLoading)
                     }
-                    .disabled(!config.isConfigured || isLoading)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
@@ -1080,6 +1127,30 @@ struct HomeView: View {
         .sketchCard(cornerRadius: 22)
     }
 
+    private func setRefreshStatus(_ status: RefreshStatus, toast: String, duration: Double = 2.2) {
+        refreshStatusTask?.cancel()
+        withAnimation(.easeInOut(duration: 0.2)) {
+            refreshStatus = status
+        }
+        showToast(toast)
+        refreshStatusTask = Task {
+            try? await Task.sleep(for: .seconds(duration))
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    if refreshStatus == status { refreshStatus = nil }
+                }
+            }
+        }
+    }
+
+    private func isCancelledError(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if let urlError = error as? URLError, urlError.code == .cancelled { return true }
+        let nsError = error as NSError
+        return nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled
+    }
+
     private func refreshAll() async {
         guard config.isConfigured else { return }
         if isLoading { return }
@@ -1091,8 +1162,13 @@ struct HomeView: View {
             async let shTask = DreamAPIClient.shared.fetchSmartHome()
             summary = try await sumTask
             smartHome = try? await shTask
+            setRefreshStatus(.success, toast: "已刷新状态")
         } catch {
+            if isCancelledError(error) {
+                return
+            }
             errorMsg = error.localizedDescription
+            setRefreshStatus(.failure, toast: "刷新失败：\(error.localizedDescription)", duration: 3.0)
         }
         // 健康快照单独异步刷新，避免 HealthKit 回调挂起时右上角刷新图标一直转圈
         Task { @MainActor in
