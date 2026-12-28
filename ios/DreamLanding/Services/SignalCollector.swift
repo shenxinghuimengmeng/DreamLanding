@@ -46,6 +46,10 @@ final class SignalCollector: NSObject, ObservableObject {
     private var isHomeLANReachable: Bool = false
     private var networkDebounceTask: Task<Void, Never>?
     private var homeLANProbeTask: Task<Bool, Never>?
+    private var homeWiFiGraceTask: Task<Void, Never>?
+    private var homeWiFiLostAt: Date?
+    private var lastHomeLANProbeAt: Date?
+    private let homeWiFiGraceSeconds: TimeInterval = 120
     private var lastLocation: CLLocation?
     private var lastReportedLocation: CLLocation?
     private var lastAutoReportAt: Date?
@@ -134,11 +138,26 @@ final class SignalCollector: NSObject, ObservableObject {
         currentNetworkType = kind
 
         if kind != "wifi" {
-            lastProbedWiFiFingerprint = nil
-            lastProbedLANURLString = nil
-            hasProbedCurrentWiFi = false
-            isHomeLANReachable = false
-            homeLANProbeStatus = (DreamConfigStore.shared.effectiveHomeLANURL != nil) ? "非 Wi-Fi 环境，未探测家庭局域网" : ""
+            if prevKind == "wifi" && isHomeLANReachable && hasProbedCurrentWiFi {
+                // 2 分钟宽限：刚从家庭 Wi-Fi 断开（走到阳台 / 弱信号切蜂窝）先不清“在家”结论，
+                // 宽限期内回到 Wi-Fi 不重探；超过 2 分钟仍未回来才真正清空并补一条外出上报。
+                if homeWiFiLostAt == nil { homeWiFiLostAt = Date() }
+                homeLANProbeStatus = "Wi-Fi 已断开，2 分钟内回到家庭 Wi-Fi 仍算在家"
+                homeWiFiGraceTask?.cancel()
+                homeWiFiGraceTask = Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(self?.homeWiFiGraceSeconds ?? 120))
+                    guard !Task.isCancelled else { return }
+                    guard let self else { return }
+                    guard self.currentEffectiveNetworkType() != "wifi" else { return }
+                    self.clearHomeWiFiState(statusText: (DreamConfigStore.shared.effectiveHomeLANURL != nil) ? "非 Wi-Fi 环境，未探测家庭局域网" : "")
+                    guard DreamConfigStore.shared.isConfigured else { return }
+                    try? await self.buildAndSendReport(triggerReason: "network_change")
+                }
+            } else {
+                homeWiFiLostAt = nil
+                homeWiFiGraceTask?.cancel()
+                clearHomeWiFiState(statusText: (DreamConfigStore.shared.effectiveHomeLANURL != nil) ? "非 Wi-Fi 环境，未探测家庭局域网" : "")
+            }
             guard prevKind != kind else { return }
             networkDebounceTask?.cancel()
             networkDebounceTask = Task {
@@ -152,6 +171,8 @@ final class SignalCollector: NSObject, ObservableObject {
             return
         }
 
+        homeWiFiLostAt = nil
+        homeWiFiGraceTask?.cancel()
         let currentFP = Self.makeWiFiFingerprint(gatewaySignature: gatewaySignature)
         let currentLANURL = DreamConfigStore.shared.effectiveHomeLANURL?.absoluteString
         let sameWiFi = (prevKind == "wifi")
@@ -184,11 +205,10 @@ final class SignalCollector: NSObject, ObservableObject {
     @discardableResult
     func refreshHomeLANReachability(force: Bool = false, wifiFingerprint: String? = nil) async -> Bool {
         guard currentEffectiveNetworkType() == "wifi" else {
-            isHomeLANReachable = false
-            hasProbedCurrentWiFi = false
-            lastProbedWiFiFingerprint = nil
-            lastProbedLANURLString = nil
-            homeLANProbeStatus = (DreamConfigStore.shared.effectiveHomeLANURL != nil) ? "非 Wi-Fi 环境，未探测家庭局域网" : ""
+            if isInHomeWiFiGrace && isHomeLANReachable { return true }
+            homeWiFiLostAt = nil
+            homeWiFiGraceTask?.cancel()
+            clearHomeWiFiState(statusText: (DreamConfigStore.shared.effectiveHomeLANURL != nil) ? "非 Wi-Fi 环境，未探测家庭局域网" : "")
             return false
         }
         guard let lanURL = DreamConfigStore.shared.effectiveHomeLANURL else {
@@ -200,10 +220,15 @@ final class SignalCollector: NSObject, ObservableObject {
         }
         let lanURLStr = lanURL.absoluteString
         if !force && hasProbedCurrentWiFi && lastProbedLANURLString == lanURLStr {
-            return isHomeLANReachable
+            // 正结果（在家）在 Wi-Fi 不变期间一直沿用；负结果只认 2 分钟，过期后重探，避免一次失败被长期沿用
+            let negativeFresh = lastHomeLANProbeAt.map { Date().timeIntervalSince($0) < homeWiFiGraceSeconds } ?? false
+            if isHomeLANReachable || negativeFresh { return isHomeLANReachable }
         }
         if let existing = homeLANProbeTask {
-            return await existing.value
+            let ok = await existing.value
+            isHomeLANReachable = ok
+            homeLANProbeStatus = ok ? "当前 Wi-Fi 已确认在家（\(lanURL.host ?? "LAN")）" : "当前 Wi-Fi 未检测到家庭局域网服务端"
+            return ok
         }
         let task = Task<Bool, Never> {
             await DreamAPIClient.shared.probeHomeLAN(baseURL: lanURL)
@@ -221,8 +246,28 @@ final class SignalCollector: NSObject, ObservableObject {
             )
         }
         isHomeLANReachable = ok
+        lastHomeLANProbeAt = Date()
+        homeWiFiLostAt = nil
+        homeWiFiGraceTask?.cancel()
         homeLANProbeStatus = ok ? "当前 Wi-Fi 已确认在家（\(lanURL.host ?? "LAN")）" : "当前 Wi-Fi 未检测到家庭局域网服务端"
         return ok
+    }
+
+    private var isInHomeWiFiGrace: Bool {
+        guard let lostAt = homeWiFiLostAt else { return false }
+        return Date().timeIntervalSince(lostAt) < homeWiFiGraceSeconds
+    }
+
+    private var isEffectivelyOnWiFi: Bool {
+        currentEffectiveNetworkType() == "wifi" || isInHomeWiFiGrace
+    }
+
+    private func clearHomeWiFiState(statusText: String) {
+        lastProbedWiFiFingerprint = nil
+        lastProbedLANURLString = nil
+        hasProbedCurrentWiFi = false
+        isHomeLANReachable = false
+        homeLANProbeStatus = statusText
     }
 
     func requestLocationPermission() {
@@ -591,7 +636,7 @@ final class SignalCollector: NSObject, ObservableObject {
     }
 
     private func resolvePlaceSemantic() -> (status: String, name: String, isHome: Bool, statusNote: String) {
-        let isOnWiFi = (currentEffectiveNetworkType() == "wifi")
+        let isOnWiFi = isEffectivelyOnWiFi
         if isOnWiFi && isHomeLANReachable {
             if let homeFence = DreamConfigStore.shared.fences.first(where: { $0.enabled && $0.isHome }) {
                 let note = (homeFence.statusNote ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
