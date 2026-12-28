@@ -5,6 +5,224 @@ import UIKit
 import Network
 import EventKit
 import UserNotifications
+import Darwin
+
+/// 单一状态机：集中管理家庭 Wi-Fi / 局域网探活的全部状态与转移规则。
+/// 无副作用设计（网络请求、Timer、上报由 SignalCollector 执行），便于独立单测与长期维护。
+struct HomeWiFiStateMachine {
+    struct WiFiIdentity: Equatable {
+        let lanURLString: String
+        let fingerprint: String
+    }
+
+    enum State: Equatable {
+        case unknown
+        case unconfigured
+        case nonWiFi(hasLANConfig: Bool)
+        case confirmed(identity: WiFiIdentity, host: String, confirmedAt: Date)
+        case unreachable(identity: WiFiIdentity, probedAt: Date)
+        case grace(identity: WiFiIdentity, host: String, lostAt: Date)
+    }
+
+    enum NetworkDecision: Equatable {
+        case none
+        case startGrace(duration: TimeInterval)
+        case cancelGraceAndRestore
+        case scheduleDebounceProbe(reportOnTransition: Bool)
+        case expireToNonWiFiAndReport
+    }
+
+    enum RefreshDecision: Equatable {
+        case useCached(Bool)
+        case probe(WiFiIdentity)
+    }
+
+    let graceSeconds: TimeInterval
+    let negativeTTLSeconds: TimeInterval
+    private(set) var state: State = .unknown
+
+    init(graceSeconds: TimeInterval = 120, negativeTTLSeconds: TimeInterval = 120) {
+        self.graceSeconds = graceSeconds
+        self.negativeTTLSeconds = negativeTTLSeconds
+    }
+
+    func isInActiveGrace(now: Date = Date()) -> Bool {
+        guard case .grace(_, _, let lostAt) = state else { return false }
+        return now.timeIntervalSince(lostAt) < graceSeconds
+    }
+
+    func isHomeActive(now: Date = Date()) -> Bool {
+        switch state {
+        case .confirmed:
+            return true
+        case .grace(_, _, let lostAt):
+            return now.timeIntervalSince(lostAt) < graceSeconds
+        default:
+            return false
+        }
+    }
+
+    var statusText: String {
+        switch state {
+        case .unknown, .unconfigured:
+            return ""
+        case .nonWiFi(let hasLANConfig):
+            return hasLANConfig ? "非 Wi-Fi 环境，未探测家庭局域网" : ""
+        case .confirmed(_, let host, _):
+            return "当前 Wi-Fi 已确认在家（\(host)）"
+        case .unreachable:
+            return "当前 Wi-Fi 未检测到家庭局域网服务端"
+        case .grace:
+            return "Wi-Fi 已断开，2 分钟内回到家庭 Wi-Fi 仍算在家"
+        }
+    }
+
+    /// 防止后台挂起导致 Timer 未触发时永久停留在 grace
+    @discardableResult
+    mutating func expireGraceIfNeeded(now: Date = Date(), hasLANConfig: Bool) -> Bool {
+        guard case .grace(_, _, let lostAt) = state else { return false }
+        guard now.timeIntervalSince(lostAt) >= graceSeconds else { return false }
+        state = hasLANConfig ? .nonWiFi(hasLANConfig: true) : .unconfigured
+        return true
+    }
+
+    mutating func handleNetworkChange(
+        kind: String,
+        prevKind: String,
+        hasLANConfig: Bool,
+        identity: WiFiIdentity?,
+        now: Date = Date()
+    ) -> NetworkDecision {
+        if kind != "wifi" {
+            switch state {
+            case .confirmed(let id, let host, _):
+                state = .grace(identity: id, host: host, lostAt: now)
+                return .startGrace(duration: graceSeconds)
+            case .grace(_, _, let lostAt):
+                if now.timeIntervalSince(lostAt) < graceSeconds {
+                    return .none
+                }
+                state = hasLANConfig ? .nonWiFi(hasLANConfig: true) : .unconfigured
+                return .expireToNonWiFiAndReport
+            default:
+                state = hasLANConfig ? .nonWiFi(hasLANConfig: true) : .unconfigured
+                return .none
+            }
+        }
+
+        guard let identity else {
+            state = .unconfigured
+            return .none
+        }
+
+        switch state {
+        case .grace(let graceID, let host, let lostAt):
+            if now.timeIntervalSince(lostAt) < graceSeconds && graceID == identity {
+                state = .confirmed(identity: graceID, host: host, confirmedAt: now)
+                return .cancelGraceAndRestore
+            }
+            return .scheduleDebounceProbe(reportOnTransition: prevKind != "unknown")
+        case .confirmed(let curID, _, _):
+            if curID == identity { return .none }
+            return .scheduleDebounceProbe(reportOnTransition: prevKind != "unknown")
+        case .unreachable(let curID, _):
+            if prevKind == "wifi" && curID == identity { return .none }
+            return .scheduleDebounceProbe(reportOnTransition: prevKind != "unknown")
+        case .unknown, .nonWiFi, .unconfigured:
+            return .scheduleDebounceProbe(reportOnTransition: prevKind != "unknown")
+        }
+    }
+
+    mutating func handleGraceTimerExpired(hasLANConfig: Bool, isCurrentlyWiFi: Bool) -> Bool {
+        guard !isCurrentlyWiFi else { return false }
+        guard case .grace = state else { return false }
+        state = hasLANConfig ? .nonWiFi(hasLANConfig: true) : .unconfigured
+        return true
+    }
+
+    /// 800ms 防抖稳定后决定恢复宽限、复用已有结果还是执行探活
+    mutating func evaluateAfterDebounce(
+        identity: WiFiIdentity?,
+        reportOnTransition: Bool,
+        now: Date = Date()
+    ) -> NetworkDecision {
+        guard let identity else {
+            state = .unconfigured
+            return .none
+        }
+        switch state {
+        case .grace(let graceID, let host, let lostAt):
+            if now.timeIntervalSince(lostAt) < graceSeconds && graceID == identity {
+                state = .confirmed(identity: graceID, host: host, confirmedAt: now)
+                return .cancelGraceAndRestore
+            }
+            return .scheduleDebounceProbe(reportOnTransition: reportOnTransition)
+        case .confirmed(let curID, _, _):
+            if curID == identity { return .none }
+            return .scheduleDebounceProbe(reportOnTransition: reportOnTransition)
+        case .unreachable(let curID, let probedAt):
+            if curID == identity && now.timeIntervalSince(probedAt) < negativeTTLSeconds {
+                return .none
+            }
+            return .scheduleDebounceProbe(reportOnTransition: reportOnTransition)
+        case .unknown, .nonWiFi, .unconfigured:
+            return .scheduleDebounceProbe(reportOnTransition: reportOnTransition)
+        }
+    }
+
+    mutating func evaluateRefresh(
+        isWiFi: Bool,
+        hasLANConfig: Bool,
+        identity: WiFiIdentity?,
+        force: Bool,
+        now: Date = Date()
+    ) -> RefreshDecision {
+        guard isWiFi else {
+            if isInActiveGrace(now: now) {
+                return .useCached(true)
+            }
+            state = hasLANConfig ? .nonWiFi(hasLANConfig: true) : .unconfigured
+            return .useCached(false)
+        }
+
+        guard let identity else {
+            state = .unconfigured
+            return .useCached(false)
+        }
+
+        if !force {
+            switch state {
+            case .grace(let graceID, let host, let lostAt)
+                where now.timeIntervalSince(lostAt) < graceSeconds && graceID == identity:
+                state = .confirmed(identity: graceID, host: host, confirmedAt: now)
+                return .useCached(true)
+            case .confirmed(let curID, _, _) where curID == identity:
+                return .useCached(true)
+            case .unreachable(let curID, let probedAt) where curID == identity:
+                if now.timeIntervalSince(probedAt) < negativeTTLSeconds {
+                    return .useCached(false)
+                }
+            default:
+                break
+            }
+        }
+
+        return .probe(identity)
+    }
+
+    mutating func applyProbeResult(
+        ok: Bool,
+        identity: WiFiIdentity,
+        host: String,
+        now: Date = Date()
+    ) {
+        if ok {
+            state = .confirmed(identity: identity, host: host, confirmedAt: now)
+        } else {
+            state = .unreachable(identity: identity, probedAt: now)
+        }
+    }
+}
 
 @MainActor
 final class SignalCollector: NSObject, ObservableObject {
@@ -39,17 +257,17 @@ final class SignalCollector: NSObject, ObservableObject {
     private let locationManager = CLLocationManager()
     private let healthStore = HKHealthStore()
     private let pathMonitor = NWPathMonitor()
+    private struct InFlightHomeProbe {
+        let id: UUID
+        let identity: HomeWiFiStateMachine.WiFiIdentity
+        let task: Task<Bool, Never>
+    }
+
     private var currentNetworkType: String = "unknown"
-    private var lastProbedWiFiFingerprint: String?
-    private var lastProbedLANURLString: String?
-    private var hasProbedCurrentWiFi: Bool = false
-    private var isHomeLANReachable: Bool = false
+    private var homeWiFiSM = HomeWiFiStateMachine(graceSeconds: 120, negativeTTLSeconds: 120)
+    private var homeProbeInFlight: InFlightHomeProbe?
     private var networkDebounceTask: Task<Void, Never>?
-    private var homeLANProbeTask: Task<Bool, Never>?
     private var homeWiFiGraceTask: Task<Void, Never>?
-    private var homeWiFiLostAt: Date?
-    private var lastHomeLANProbeAt: Date?
-    private let homeWiFiGraceSeconds: TimeInterval = 120
     private var lastLocation: CLLocation?
     private var lastReportedLocation: CLLocation?
     private var lastAutoReportAt: Date?
@@ -133,141 +351,200 @@ final class SignalCollector: NSObject, ObservableObject {
         return "gw:\(gw)|ip:\(ipPart)"
     }
 
+    private func currentWiFiIdentity(gatewaySignature: String? = nil, wifiFingerprint: String? = nil) -> HomeWiFiStateMachine.WiFiIdentity? {
+        guard let lanURL = DreamConfigStore.shared.effectiveHomeLANURL else { return nil }
+        let fp: String
+        if let wifiFingerprint {
+            fp = wifiFingerprint
+        } else {
+            let gw = gatewaySignature ?? pathMonitor.currentPath.gateways.map { "\($0)" }.sorted().joined(separator: ",")
+            fp = Self.makeWiFiFingerprint(gatewaySignature: gw)
+        }
+        return HomeWiFiStateMachine.WiFiIdentity(lanURLString: lanURL.absoluteString, fingerprint: fp)
+    }
+
+    private func syncHomeLANProbeStatus() {
+        let next = homeWiFiSM.statusText
+        if homeLANProbeStatus != next {
+            homeLANProbeStatus = next
+        }
+    }
+
+    private func cancelInFlightHomeProbe() {
+        homeProbeInFlight?.task.cancel()
+        homeProbeInFlight = nil
+    }
+
+    private func startGraceTimer(duration: TimeInterval) {
+        homeWiFiGraceTask?.cancel()
+        homeWiFiGraceTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(duration))
+            guard !Task.isCancelled else { return }
+            guard let self else { return }
+            let hasLANConfig = DreamConfigStore.shared.effectiveHomeLANURL != nil
+            let expired = self.homeWiFiSM.handleGraceTimerExpired(
+                hasLANConfig: hasLANConfig,
+                isCurrentlyWiFi: self.currentEffectiveNetworkType() == "wifi"
+            )
+            guard expired else { return }
+            self.homeWiFiGraceTask = nil
+            self.syncHomeLANProbeStatus()
+            guard DreamConfigStore.shared.isConfigured else { return }
+            try? await self.buildAndSendReport(triggerReason: "network_change")
+        }
+    }
+
     private func handleNetworkTypeChange(_ kind: String, gatewaySignature: String = "") {
         let prevKind = currentNetworkType
         currentNetworkType = kind
+        let hasLANConfig = DreamConfigStore.shared.effectiveHomeLANURL != nil
+        let identity = (kind == "wifi") ? currentWiFiIdentity(gatewaySignature: gatewaySignature) : nil
 
         if kind != "wifi" {
-            if prevKind == "wifi" && isHomeLANReachable && hasProbedCurrentWiFi {
-                // 2 分钟宽限：刚从家庭 Wi-Fi 断开（走到阳台 / 弱信号切蜂窝）先不清“在家”结论，
-                // 宽限期内回到 Wi-Fi 不重探；超过 2 分钟仍未回来才真正清空并补一条外出上报。
-                if homeWiFiLostAt == nil { homeWiFiLostAt = Date() }
-                homeLANProbeStatus = "Wi-Fi 已断开，2 分钟内回到家庭 Wi-Fi 仍算在家"
-                homeWiFiGraceTask?.cancel()
-                homeWiFiGraceTask = Task { [weak self] in
-                    try? await Task.sleep(for: .seconds(self?.homeWiFiGraceSeconds ?? 120))
-                    guard !Task.isCancelled else { return }
-                    guard let self else { return }
-                    guard self.currentEffectiveNetworkType() != "wifi" else { return }
-                    self.clearHomeWiFiState(statusText: (DreamConfigStore.shared.effectiveHomeLANURL != nil) ? "非 Wi-Fi 环境，未探测家庭局域网" : "")
-                    guard DreamConfigStore.shared.isConfigured else { return }
-                    try? await self.buildAndSendReport(triggerReason: "network_change")
-                }
-            } else {
-                homeWiFiLostAt = nil
-                homeWiFiGraceTask?.cancel()
-                clearHomeWiFiState(statusText: (DreamConfigStore.shared.effectiveHomeLANURL != nil) ? "非 Wi-Fi 环境，未探测家庭局域网" : "")
-            }
-            guard prevKind != kind else { return }
+            // 离开 Wi-Fi 时作废进行中的旧探活，防止超时回调覆写宽限或非 Wi-Fi 状态
+            cancelInFlightHomeProbe()
             networkDebounceTask?.cancel()
-            networkDebounceTask = Task {
-                try? await Task.sleep(for: .milliseconds(800))
-                guard !Task.isCancelled else { return }
+            let decision = homeWiFiSM.handleNetworkChange(
+                kind: kind,
+                prevKind: prevKind,
+                hasLANConfig: hasLANConfig,
+                identity: nil
+            )
+            syncHomeLANProbeStatus()
+            switch decision {
+            case .startGrace(let duration):
+                startGraceTimer(duration: duration)
+            case .expireToNonWiFiAndReport:
+                homeWiFiGraceTask?.cancel()
+                homeWiFiGraceTask = nil
                 guard DreamConfigStore.shared.isConfigured else { return }
-                if prevKind != "unknown" && kind != "offline" {
-                    try? await self.buildAndSendReport(triggerReason: "network_change")
+                Task { [weak self] in
+                    try? await self?.buildAndSendReport(triggerReason: "network_change")
                 }
+            case .none:
+                if !homeWiFiSM.isInActiveGrace() {
+                    homeWiFiGraceTask?.cancel()
+                    homeWiFiGraceTask = nil
+                }
+                guard prevKind != kind else { return }
+                networkDebounceTask = Task { [weak self] in
+                    try? await Task.sleep(for: .milliseconds(800))
+                    guard !Task.isCancelled else { return }
+                    guard let self, DreamConfigStore.shared.isConfigured else { return }
+                    if prevKind != "unknown" && kind != "offline" {
+                        try? await self.buildAndSendReport(triggerReason: "network_change")
+                    }
+                }
+            default:
+                break
             }
             return
         }
 
-        homeWiFiLostAt = nil
-        homeWiFiGraceTask?.cancel()
-        let currentFP = Self.makeWiFiFingerprint(gatewaySignature: gatewaySignature)
-        let currentLANURL = DreamConfigStore.shared.effectiveHomeLANURL?.absoluteString
-        let sameWiFi = (prevKind == "wifi")
-            && hasProbedCurrentWiFi
-            && (lastProbedWiFiFingerprint == currentFP)
-            && (lastProbedLANURLString == currentLANURL)
-        guard !sameWiFi else { return }
-
-        networkDebounceTask?.cancel()
-        networkDebounceTask = Task {
-            try? await Task.sleep(for: .milliseconds(800))
-            guard !Task.isCancelled else { return }
-            guard DreamConfigStore.shared.isConfigured else { return }
-            guard self.currentEffectiveNetworkType() == "wifi" else { return }
-            let stableFP = Self.makeWiFiFingerprint(gatewaySignature: gatewaySignature)
-            let stableLANURL = DreamConfigStore.shared.effectiveHomeLANURL?.absoluteString
-            if self.hasProbedCurrentWiFi
-                && self.lastProbedWiFiFingerprint == stableFP
-                && self.lastProbedLANURLString == stableLANURL {
-                return
+        let decision = homeWiFiSM.handleNetworkChange(
+            kind: kind,
+            prevKind: prevKind,
+            hasLANConfig: hasLANConfig,
+            identity: identity
+        )
+        syncHomeLANProbeStatus()
+        switch decision {
+        case .cancelGraceAndRestore:
+            homeWiFiGraceTask?.cancel()
+            homeWiFiGraceTask = nil
+            networkDebounceTask?.cancel()
+        case .none:
+            return
+        case .scheduleDebounceProbe(let reportOnTransition):
+            networkDebounceTask?.cancel()
+            networkDebounceTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(800))
+                guard !Task.isCancelled else { return }
+                guard let self, DreamConfigStore.shared.isConfigured else { return }
+                guard self.currentEffectiveNetworkType() == "wifi" else { return }
+                let stableIdentity = self.currentWiFiIdentity(gatewaySignature: gatewaySignature)
+                let after = self.homeWiFiSM.evaluateAfterDebounce(
+                    identity: stableIdentity,
+                    reportOnTransition: reportOnTransition
+                )
+                self.syncHomeLANProbeStatus()
+                switch after {
+                case .cancelGraceAndRestore:
+                    self.homeWiFiGraceTask?.cancel()
+                    self.homeWiFiGraceTask = nil
+                case .none:
+                    return
+                case .scheduleDebounceProbe(let shouldReport):
+                    if let stableIdentity {
+                        _ = await self.refreshHomeLANReachability(force: false, wifiFingerprint: stableIdentity.fingerprint)
+                    }
+                    if shouldReport {
+                        try? await self.buildAndSendReport(triggerReason: "network_change")
+                    }
+                default:
+                    break
+                }
             }
-            _ = await self.refreshHomeLANReachability(force: true, wifiFingerprint: stableFP)
-            // 首次初始化 unknown -> wifi 不抢跑，仅在真实网络/Wi-Fi 切换时触发上报
-            if prevKind != "unknown" {
-                try? await self.buildAndSendReport(triggerReason: "network_change")
-            }
+        default:
+            break
         }
     }
 
     @discardableResult
     func refreshHomeLANReachability(force: Bool = false, wifiFingerprint: String? = nil) async -> Bool {
-        guard currentEffectiveNetworkType() == "wifi" else {
-            if isInHomeWiFiGrace && isHomeLANReachable { return true }
-            homeWiFiLostAt = nil
-            homeWiFiGraceTask?.cancel()
-            clearHomeWiFiState(statusText: (DreamConfigStore.shared.effectiveHomeLANURL != nil) ? "非 Wi-Fi 环境，未探测家庭局域网" : "")
-            return false
-        }
-        guard let lanURL = DreamConfigStore.shared.effectiveHomeLANURL else {
-            isHomeLANReachable = false
-            hasProbedCurrentWiFi = false
-            lastProbedLANURLString = nil
-            homeLANProbeStatus = ""
-            return false
-        }
-        let lanURLStr = lanURL.absoluteString
-        if !force && hasProbedCurrentWiFi && lastProbedLANURLString == lanURLStr {
-            // 正结果（在家）在 Wi-Fi 不变期间一直沿用；负结果只认 2 分钟，过期后重探，避免一次失败被长期沿用
-            let negativeFresh = lastHomeLANProbeAt.map { Date().timeIntervalSince($0) < homeWiFiGraceSeconds } ?? false
-            if isHomeLANReachable || negativeFresh { return isHomeLANReachable }
-        }
-        if let existing = homeLANProbeTask {
-            let ok = await existing.value
-            isHomeLANReachable = ok
-            homeLANProbeStatus = ok ? "当前 Wi-Fi 已确认在家（\(lanURL.host ?? "LAN")）" : "当前 Wi-Fi 未检测到家庭局域网服务端"
-            return ok
-        }
-        let task = Task<Bool, Never> {
-            await DreamAPIClient.shared.probeHomeLAN(baseURL: lanURL)
-        }
-        homeLANProbeTask = task
-        let ok = await task.value
-        homeLANProbeTask = nil
-        hasProbedCurrentWiFi = true
-        lastProbedLANURLString = lanURLStr
-        if let fp = wifiFingerprint {
-            lastProbedWiFiFingerprint = fp
-        } else {
-            lastProbedWiFiFingerprint = Self.makeWiFiFingerprint(
-                gatewaySignature: pathMonitor.currentPath.gateways.map { "\($0)" }.sorted().joined(separator: ",")
-            )
-        }
-        isHomeLANReachable = ok
-        lastHomeLANProbeAt = Date()
-        homeWiFiLostAt = nil
-        homeWiFiGraceTask?.cancel()
-        homeLANProbeStatus = ok ? "当前 Wi-Fi 已确认在家（\(lanURL.host ?? "LAN")）" : "当前 Wi-Fi 未检测到家庭局域网服务端"
-        return ok
-    }
+        let lanURL = DreamConfigStore.shared.effectiveHomeLANURL
+        let hasLANConfig = lanURL != nil
+        let isWiFi = currentEffectiveNetworkType() == "wifi"
+        let identity = isWiFi ? currentWiFiIdentity(wifiFingerprint: wifiFingerprint) : nil
 
-    private var isInHomeWiFiGrace: Bool {
-        guard let lostAt = homeWiFiLostAt else { return false }
-        return Date().timeIntervalSince(lostAt) < homeWiFiGraceSeconds
-    }
+        homeWiFiSM.expireGraceIfNeeded(hasLANConfig: hasLANConfig)
+        let decision = homeWiFiSM.evaluateRefresh(
+            isWiFi: isWiFi,
+            hasLANConfig: hasLANConfig,
+            identity: identity,
+            force: force
+        )
+        syncHomeLANProbeStatus()
 
-    private var isEffectivelyOnWiFi: Bool {
-        currentEffectiveNetworkType() == "wifi" || isInHomeWiFiGrace
-    }
+        switch decision {
+        case .useCached(let cached):
+            if case .confirmed = homeWiFiSM.state {
+                homeWiFiGraceTask?.cancel()
+                homeWiFiGraceTask = nil
+            } else if !homeWiFiSM.isInActiveGrace() {
+                homeWiFiGraceTask?.cancel()
+                homeWiFiGraceTask = nil
+            }
+            return cached
 
-    private func clearHomeWiFiState(statusText: String) {
-        lastProbedWiFiFingerprint = nil
-        lastProbedLANURLString = nil
-        hasProbedCurrentWiFi = false
-        isHomeLANReachable = false
-        homeLANProbeStatus = statusText
+        case .probe(let targetIdentity):
+            guard let lanURL else { return false }
+            if let existing = homeProbeInFlight {
+                if existing.identity == targetIdentity {
+                    return await existing.task.value
+                }
+                existing.task.cancel()
+                homeProbeInFlight = nil
+            }
+            let probeID = UUID()
+            let host = lanURL.host ?? "LAN"
+            let task = Task<Bool, Never> { [weak self] in
+                let ok = await DreamAPIClient.shared.probeHomeLAN(baseURL: lanURL)
+                guard let self else { return ok }
+                // 单一提交入口：仅当本探活仍是当前活动任务时才写回状态机
+                guard self.homeProbeInFlight?.id == probeID else {
+                    return self.homeWiFiSM.isHomeActive()
+                }
+                self.homeProbeInFlight = nil
+                self.homeWiFiGraceTask?.cancel()
+                self.homeWiFiGraceTask = nil
+                self.homeWiFiSM.applyProbeResult(ok: ok, identity: targetIdentity, host: host)
+                self.syncHomeLANProbeStatus()
+                return ok
+            }
+            homeProbeInFlight = InFlightHomeProbe(id: probeID, identity: targetIdentity, task: task)
+            return await task.value
+        }
     }
 
     func requestLocationPermission() {
@@ -590,6 +867,19 @@ final class SignalCollector: NSObject, ObservableObject {
                 value: AnyCodable(placeDict),
                 observedAt: nowISO
             )
+        } else if placeInfo.isHome {
+            var placeDict: [String: Any] = [
+                "place_name": placeInfo.name,
+                "is_home": true
+            ]
+            if !placeInfo.statusNote.isEmpty {
+                placeDict["status_note"] = placeInfo.statusNote
+            }
+            signals["location.place"] = SignalPayload(
+                status: placeInfo.status,
+                value: AnyCodable(placeDict),
+                observedAt: nowISO
+            )
         }
 
         let env = ReportEnvelope(
@@ -636,8 +926,10 @@ final class SignalCollector: NSObject, ObservableObject {
     }
 
     private func resolvePlaceSemantic() -> (status: String, name: String, isHome: Bool, statusNote: String) {
-        let isOnWiFi = isEffectivelyOnWiFi
-        if isOnWiFi && isHomeLANReachable {
+        homeWiFiSM.expireGraceIfNeeded(hasLANConfig: DreamConfigStore.shared.effectiveHomeLANURL != nil)
+        syncHomeLANProbeStatus()
+        let isOnWiFi = currentEffectiveNetworkType() == "wifi" || homeWiFiSM.isInActiveGrace()
+        if homeWiFiSM.isHomeActive() {
             if let homeFence = DreamConfigStore.shared.fences.first(where: { $0.enabled && $0.isHome }) {
                 let note = (homeFence.statusNote ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 currentPlaceLabel = homeFence.name
@@ -1108,7 +1400,7 @@ extension SignalCollector: CLLocationManagerDelegate {
             self.lastLocation = latest
             _ = self.resolvePlaceSemantic()
 
-            // 后台显著位置变化或位移超过 200 米时自动静默上报（3 分钟节流）
+            // 后台显著位置变化或位移超过 200 米时自动静默上报给小回（3 分钟节流）
             guard DreamConfigStore.shared.isConfigured else { return }
             let movedFar = prev.map { latest.distance(from: $0) >= 200 } ?? true
             let cooldownOK = self.lastAutoReportAt.map { Date().timeIntervalSince($0) >= 180 } ?? true
