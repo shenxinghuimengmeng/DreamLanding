@@ -82,7 +82,7 @@ class DreamStorage:
                     created_at TEXT NOT NULL
                 );
 
-                CREATE TABLE IF NOT EXISTS companion_notes (
+                CREATE TABLE IF NOT EXISTS xavier_notes (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     message TEXT NOT NULL,
                     created_at TEXT NOT NULL,
@@ -238,6 +238,59 @@ class DreamStorage:
                     ),
                 )
             for ev in wake_events:
+                conn.execute(
+                    """
+                    INSERT INTO wake_events (
+                        report_id, signal_key, event_type, summary,
+                        prev_value_json, new_value_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        report_id,
+                        ev["signal_key"],
+                        ev["event_type"],
+                        ev["summary"],
+                        json.dumps(ev.get("prev"), ensure_ascii=False)
+                        if ev.get("prev") is not None
+                        else None,
+                        json.dumps(ev.get("new"), ensure_ascii=False)
+                        if ev.get("new") is not None
+                        else None,
+                        now,
+                    ),
+                )
+
+    def update_signal_state(
+        self,
+        signal_key: str,
+        status: str,
+        value: Any,
+        observed_at: Optional[str] = None,
+        wake_events: Optional[List[Dict[str, Any]]] = None,
+        report_id: str = "system",
+    ) -> None:
+        now = utc_now_iso()
+        obs = observed_at or now
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO signal_state (signal_key, status, value_json, observed_at, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(signal_key) DO UPDATE SET
+                    status=excluded.status,
+                    value_json=excluded.value_json,
+                    observed_at=excluded.observed_at,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    signal_key,
+                    status,
+                    json.dumps(value, ensure_ascii=False) if value is not None else None,
+                    obs,
+                    now,
+                ),
+            )
+            for ev in (wake_events or []):
                 conn.execute(
                     """
                     INSERT INTO wake_events (
@@ -418,7 +471,7 @@ class DreamStorage:
             cur = conn.execute("DELETE FROM parcels WHERE id = ?", (parcel_id,))
             return cur.rowcount > 0
 
-    # ---- Mood stickers & Companion notes ----
+    # ---- Mood stickers & Xavier notes ----
     def add_mood(self, sticker: str, note: str = "") -> Dict[str, Any]:
         now = utc_now_iso()
         with self._lock, self._connect() as conn:
@@ -434,19 +487,19 @@ class DreamStorage:
             row = conn.execute("SELECT * FROM mood_notes ORDER BY id DESC LIMIT 1").fetchone()
             return dict(row) if row else None
 
-    def set_companion_note(self, message: str) -> Dict[str, Any]:
+    def set_xavier_note(self, message: str) -> Dict[str, Any]:
         now = utc_now_iso()
         with self._lock, self._connect() as conn:
             cur = conn.execute(
-                "INSERT INTO companion_notes (message, created_at) VALUES (?, ?)",
+                "INSERT INTO xavier_notes (message, created_at) VALUES (?, ?)",
                 (message.strip(), now),
             )
-            row = conn.execute("SELECT * FROM companion_notes WHERE id = ?", (cur.lastrowid,)).fetchone()
+            row = conn.execute("SELECT * FROM xavier_notes WHERE id = ?", (cur.lastrowid,)).fetchone()
             return dict(row)
 
-    def get_latest_companion_note(self) -> Optional[Dict[str, Any]]:
+    def get_latest_xavier_note(self) -> Optional[Dict[str, Any]]:
         with self._lock, self._connect() as conn:
-            row = conn.execute("SELECT * FROM companion_notes ORDER BY id DESC LIMIT 1").fetchone()
+            row = conn.execute("SELECT * FROM xavier_notes ORDER BY id DESC LIMIT 1").fetchone()
             return dict(row) if row else None
 
     # ---- Todos ----

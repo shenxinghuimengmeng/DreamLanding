@@ -59,7 +59,7 @@ class DreamServerTest(unittest.TestCase):
         payload = {
             "schema_version": "1.0",
             "report_id": "rpt-001",
-            "device_id": "iphone-demo",
+            "device_id": "iphone-starting",
             "ts": "2026-12-24T12:00:00+08:00",
             "trigger_reason": "manual",
             "signals": {
@@ -102,7 +102,7 @@ class DreamServerTest(unittest.TestCase):
         self.assertEqual(summary["pending_parcels_count"], 1)
         self.assertIn("东门菜鸟驿站", summary["pending_by_station"])
         self.assertEqual(summary["latest_mood"]["sticker"], "想吃点好的")
-        self.assertIn("顺手", summary["companion_note"]["message"])
+        self.assertIn("顺手", summary["xavier_note"]["message"])
 
         code, patched = self._req("PATCH", f"/api/parcels/{pid}", {"status": "picked"})
         self.assertEqual(code, 200)
@@ -149,7 +149,7 @@ class DreamServerTest(unittest.TestCase):
         payload = {
             "schema_version": "1.0",
             "report_id": "rpt-ext-001",
-            "device_id": "iphone-demo",
+            "device_id": "iphone-starting",
             "ts": "2026-12-24T14:00:00Z",
             "trigger_reason": "manual",
             "signals": {
@@ -333,7 +333,6 @@ class DreamServerTest(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertIn("shift_summary", summary)
 
-
     def test_08_sleep_inference_and_priority(self) -> None:
         # Invalid event returns 422
         code, err = self._req("POST", "/api/sleep/signal", {"event": "invalid_evt"})
@@ -419,7 +418,7 @@ class DreamServerTest(unittest.TestCase):
             {
                 "schema_version": "1.0",
                 "report_id": "rpt-sleep-hk-001",
-                "device_id": "iphone-demo",
+                "device_id": "iphone-starting",
                 "ts": "2026-12-23T08:00:00+08:00",
                 "trigger_reason": "manual",
                 "signals": {
@@ -441,7 +440,7 @@ class DreamServerTest(unittest.TestCase):
             {
                 "schema_version": "1.0",
                 "report_id": "rpt-note-001",
-                "device_id": "iphone-demo",
+                "device_id": "iphone-starting",
                 "ts": "2026-12-27T10:00:00+08:00",
                 "trigger_reason": "geofence_enter",
                 "signals": {
@@ -470,7 +469,7 @@ class DreamServerTest(unittest.TestCase):
             {
                 "schema_version": "1.0",
                 "report_id": "rpt-note-002",
-                "device_id": "iphone-demo",
+                "device_id": "iphone-starting",
                 "ts": "2026-12-27T12:00:00+08:00",
                 "trigger_reason": "geofence_enter",
                 "signals": {
@@ -495,7 +494,7 @@ class DreamServerTest(unittest.TestCase):
             {
                 "schema_version": "1.0",
                 "report_id": "rpt-note-003",
-                "device_id": "iphone-demo",
+                "device_id": "iphone-starting",
                 "ts": "2026-12-27T14:00:00+08:00",
                 "trigger_reason": "manual",
                 "signals": {
@@ -555,6 +554,100 @@ class DreamServerTest(unittest.TestCase):
 
         s_bin_full = _petkit_summary(_pets("15", "-1", "Bin is full"))
         self.assertEqual(s_bin_full["alerts"], ["集便仓满"])
+
+    def test_09_allowed_client_ips_whitelist(self) -> None:
+        cfg_orig = list(self.srv.app_ctx["config"].get("allowed_client_ips", ["127.0.0.1", "::1"]))
+        try:
+            # 1) Restrict to another IP -> 127.0.0.1 gets 403 on /health and API
+            self.srv.app_ctx["config"]["allowed_client_ips"] = ["192.168.31.187"]
+            code_h, body_h = self._req("GET", "/health", auth=False)
+            self.assertEqual(code_h, 403)
+            self.assertEqual(body_h.get("error"), "forbidden")
+
+            code_s, body_s = self._req("GET", "/api/state/summary", auth=True)
+            self.assertEqual(code_s, 403)
+            self.assertEqual(body_s.get("error"), "forbidden")
+
+            # 2) Wildcard allows all
+            self.srv.app_ctx["config"]["allowed_client_ips"] = ["*"]
+            code_h2, _ = self._req("GET", "/health", auth=False)
+            self.assertEqual(code_h2, 200)
+        finally:
+            self.srv.app_ctx["config"]["allowed_client_ips"] = cfg_orig
+
+    def test_10_home_wifi_state_machine_and_report_override(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from home_wifi import META_KEY, record_home_wifi_event, resolve_home_wifi_state
+
+        storage = self.srv.app_ctx["storage"]
+        try:
+            # 1) Invalid action -> 422
+            code_bad, _ = self._req("POST", "/api/home/wifi", {"action": "maybe"})
+            self.assertEqual(code_bad, 422)
+
+            # 2) Joined via HTTP endpoint -> sets connected + location.place=家 + arrived_home
+            code, res = self._req(
+                "POST",
+                "/api/home/wifi",
+                {"action": "joined", "ssid": "LMD", "source": "ios_shortcut"},
+            )
+            self.assertEqual(code, 200)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["home_wifi"]["state"], "connected")
+            self.assertEqual(res["home_wifi"]["ssid"], "LMD")
+
+            # 3) GET /api/home/wifi & /api/state/summary reflect home_wifi
+            code_g, g = self._req("GET", "/api/home/wifi")
+            self.assertEqual(code_g, 200)
+            self.assertEqual(g["home_wifi"]["state"], "connected")
+
+            # 4) GPS drift report while home Wi-Fi connected is overridden to 家
+            code_r, _ = self._req(
+                "POST",
+                "/api/report",
+                {
+                    "schema_version": "1.0",
+                    "report_id": "rpt-wifi-drift-001",
+                    "device_id": "iphone-starting",
+                    "ts": "2026-12-28T21:40:00+08:00",
+                    "trigger_reason": "location_change",
+                    "signals": {
+                        "location.place": {
+                            "status": "ok",
+                            "value": {"place_name": "外出中", "is_home": False},
+                        }
+                    },
+                },
+            )
+            self.assertEqual(code_r, 200)
+            code_sum, summary = self._req("GET", "/api/state/summary")
+            self.assertEqual(code_sum, 200)
+            self.assertEqual(summary["signals"]["location.place"]["value"]["place_name"], "家")
+            self.assertTrue(summary["signals"]["location.place"]["value"]["is_home"])
+            self.assertEqual(summary["home_wifi"]["state"], "connected")
+
+            # 5) Grace window: left -> grace_leaving; rejoin within 2 min cancels leave;
+            #    left again and > 2 min expires -> away + left_home wake event
+            cfg = {"home_wifi_grace_seconds": 120}
+            t0 = datetime(2026, 12, 28, 14, 0, 0, tzinfo=timezone.utc)
+            r_left = record_home_wifi_event(storage, "left", ssid="LMD", config=cfg, now=t0)
+            self.assertEqual(r_left["home_wifi"]["state"], "grace_leaving")
+            self.assertEqual(r_left["wake_events"], [])
+
+            # Rejoin after 60s -> back to connected, no arrived_home / left_home spam
+            r_rejoin = record_home_wifi_event(storage, "joined", ssid="LMD", config=cfg, now=t0 + timedelta(seconds=60))
+            self.assertEqual(r_rejoin["home_wifi"]["state"], "connected")
+            self.assertEqual(r_rejoin["wake_events"], [])
+
+            # Leave again and let 125s pass -> resolves to away and writes left_home
+            record_home_wifi_event(storage, "left", ssid="LMD", config=cfg, now=t0 + timedelta(seconds=100))
+            resolved = resolve_home_wifi_state(storage, config=cfg, now=t0 + timedelta(seconds=225))
+            self.assertEqual(resolved["state"], "away")
+            loc = storage.get_all_signals()["location.place"]["value"]
+            self.assertFalse(loc["is_home"])
+            self.assertEqual(loc["place_name"], "外出中")
+        finally:
+            storage.set_meta(META_KEY, "")
 
 
 if __name__ == "__main__":

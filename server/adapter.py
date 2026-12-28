@@ -1,10 +1,11 @@
-"""Signal envelope validation (4-state adaptation inspired by perceptkit's design), semantic diff, and clean state summary."""
+"""perceptkit envelope validation, semantic diff, and clean state summary."""
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
+from home_wifi import is_home_wifi_active, resolve_home_wifi_state
 from sleep_tracker import compute_sleep_status, record_report_activity
 from storage import DreamStorage
 from weather import fetch_weather, weather_summary_line
@@ -240,9 +241,22 @@ def ingest_report(
         return True, {"report_id": env["report_id"], "deduplicated": True, "wake_events": []}
 
     prev = storage.get_all_signals()
+    wifi_home_active, wifi_state = is_home_wifi_active(storage, config=config)
+    if wifi_home_active and "location.place" in env["signals"]:
+        loc_sig = env["signals"]["location.place"]
+        if loc_sig.get("status") == "ok" and isinstance(loc_sig.get("value"), dict):
+            lv = loc_sig["value"]
+            in_place = str(lv.get("place_name") or "").strip()
+            in_is_home = bool(lv.get("is_home")) or (in_place == "家")
+            if not in_is_home:
+                lv["place_name"] = "家"
+                lv["is_home"] = True
+                lv["source"] = "home_wifi_override"
+                if wifi_state and wifi_state.get("ssid"):
+                    lv["wifi_ssid"] = wifi_state["ssid"]
     wake_events = _extract_wake_events(prev, env["signals"], storage=storage, trigger_reason=env.get("trigger_reason", ""))
     # Phase4②: 到家且已日落 → 自适应开玄关灯组（已开的跳过，不重复操作）
-    # 可选开关：config 中设置 home_auto_lights=true 时，到家且已日落自动开玄关灯
+    # 2026-12-26 梦梦暂停：住家环境复杂，先停用自动开灯，等逻辑捋清后再开（config: home_auto_lights=true 才生效）
     if config and config.get("home_auto_lights") is True and any(ev.get("event_type") == "arrived_home" for ev in wake_events):
         try:
             from extensions_smarthome import auto_lights_on_arrival
@@ -303,7 +317,7 @@ def suggest_chibi_pose(
     pending_todos_count: int = 0,
     in_period: bool = False,
 ) -> str:
-    """Pick the companion scene pose for the App home card."""
+    """Pick the Q-version Xavier scene pose for the App home card."""
     bat = (signals.get("device.battery") or {}).get("value") or {}
     pct = _extract_battery_percent(bat)
     if isinstance(pct, (int, float)) and pct <= 15 and bat.get("state") != "charging":
@@ -319,7 +333,7 @@ def suggest_chibi_pose(
     if place == "家":
         return "snack"  # 居家放松，盘腿吃小零食
     if place and place not in ("家", "未知", "在外面"):
-        return "busy"  # 出门在外，忙碌中
+        return "busy"  # 出门在外，顺手打流浪体
     if pending_todos_count > 0 and place == "单位":
         return "busy"
     return "waiting"  # 默认日常，坐小凳子乖乖等你
@@ -389,10 +403,11 @@ def build_clean_summary(
     archive_days: int = 7,
     config: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
+    home_wifi = resolve_home_wifi_state(storage, config=config)
     signals = storage.get_all_signals()
     pending = storage.list_parcels(status="pending", archive_days=archive_days)
     latest_mood = storage.get_latest_mood()
-    latest_note = storage.get_latest_companion_note()
+    latest_note = storage.get_latest_xavier_note()
     last_meta = storage.get_last_report_meta()
     todos = storage.list_todos(include_done=True)
     pending_todos_count = sum(1 for t in todos if not t["done"])
@@ -430,7 +445,7 @@ def build_clean_summary(
         })
     station_pending = {k: len(v) for k, v in stations.items()}
 
-    # Human-readable summary lines (safe for AI companion / LLM context)
+    # Human-readable summary lines (safe for Xavier / LLM context)
     lines: List[str] = []
     place_sig = signals.get("location.place")
     if place_sig and place_sig["status"] == "ok" and place_sig["value"]:
@@ -547,7 +562,8 @@ def build_clean_summary(
         "shift_summary": shift_summary,
         "latest_mood": latest_mood,
         "sleep_status": sleep_status,
-        "companion_note": latest_note,
+        "home_wifi": home_wifi,
+        "xavier_note": latest_note,
         "recent_wake_events": storage.get_recent_wake_events(limit=5),
         "summary_text": " | ".join(lines) if lines else "暂无状态上报",
     }

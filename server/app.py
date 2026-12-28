@@ -5,12 +5,14 @@ from __future__ import annotations
 import hmac
 import json
 import sys
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib.parse import parse_qs, urlparse
 
 from adapter import EnvelopeError, build_clean_summary, ingest_report
+from home_wifi import record_home_wifi_event, resolve_home_wifi_state
 from chatdb_watcher import ChatDBWatcher
 from extensions_smarthome import (
     all_lights_off,
@@ -70,7 +72,21 @@ class DreamHandler(BaseHTTPRequestHandler):
         got = auth[7:].strip()
         return hmac.compare_digest(got, expected)
 
+    def _is_allowed(self) -> bool:
+        client_ip = str(self.client_address[0] or "")
+        if client_ip.startswith("::ffff:"):
+            client_ip = client_ip[7:]
+        allowed = self.ctx["config"].get("allowed_client_ips")
+        if allowed is None:
+            allowed = ["127.0.0.1", "::1"]
+        if "*" in allowed:
+            return True
+        return client_ip in allowed
+
     def _require_auth(self) -> bool:
+        if not self._is_allowed():
+            self._send_json(403, {"error": "forbidden"})
+            return False
         if not self._authorized():
             self._send_json(401, {"error": "unauthorized"})
             return False
@@ -80,6 +96,9 @@ class DreamHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         if path == "/health":
+            if not self._is_allowed():
+                self._send_json(403, {"error": "forbidden"})
+                return
             self._send_json(200, {"status": "ok", "service": "dreamlanding"})
             return
         if not self._require_auth():
@@ -96,7 +115,7 @@ class DreamHandler(BaseHTTPRequestHandler):
             items = storage.list_parcels(status=status, archive_days=archive_days)
             self._send_json(200, {"items": items, "count": len(items)})
         elif path == "/api/note":
-            self._send_json(200, {"note": storage.get_latest_companion_note()})
+            self._send_json(200, {"note": storage.get_latest_xavier_note()})
         elif path == "/api/todos":
             qs = parse_qs(parsed.query)
             inc = (qs.get("include_done") or ["1"])[0] != "0"
@@ -127,6 +146,9 @@ class DreamHandler(BaseHTTPRequestHandler):
         elif path == "/api/sleep/status":
             signals = storage.get_all_signals()
             self._send_json(200, compute_sleep_status(storage, signals=signals, config=self.ctx["config"]))
+        elif path == "/api/home/wifi":
+            state = resolve_home_wifi_state(storage, config=self.ctx["config"])
+            self._send_json(200, {"ok": True, "home_wifi": state})
         else:
             self._send_json(404, {"error": "not_found"})
 
@@ -209,7 +231,7 @@ class DreamHandler(BaseHTTPRequestHandler):
             if not msg:
                 self._send_json(422, {"error": "message is required"})
                 return
-            saved = storage.set_companion_note(msg)
+            saved = storage.set_xavier_note(msg)
             self._send_json(201, {"ok": True, "note": saved})
         elif path == "/api/todos":
             title = str(body.get("title", "")).strip()
@@ -287,9 +309,7 @@ class DreamHandler(BaseHTTPRequestHandler):
             code, payload = trigger_smarthome_action(self.ctx["config"], body)
             self._send_json(code, payload)
         elif path == "/api/extensions/smarthome/all_lights_off":
-            code, payload = all_lights_off(
-                self.ctx["config"], dry_run=bool(body.get("dry_run"))
-            )
+            code, payload = all_lights_off(self.ctx["config"], dry_run=bool(body.get("dry_run")))
             self._send_json(code, payload)
         elif path == "/api/sleep/signal":
             event_type = str(body.get("event") or body.get("event_type") or "").strip().lower()
@@ -306,6 +326,33 @@ class DreamHandler(BaseHTTPRequestHandler):
                     metadata=meta,
                     config=self.ctx["config"],
                 )
+                self._send_json(200, {"ok": True, **res})
+            except ValueError as e:
+                self._send_json(422, {"error": str(e)})
+        elif path == "/api/home/wifi":
+            action = body.get("action") or body.get("event") or body.get("status")
+            ssid = str(body.get("ssid") or "").strip()
+            source = str(body.get("source") or "ios_shortcut").strip() or "ios_shortcut"
+            raw_ts = body.get("ts") if isinstance(body.get("ts"), str) else body.get("timestamp")
+            ts = raw_ts if isinstance(raw_ts, str) else None
+            try:
+                res = record_home_wifi_event(
+                    storage,
+                    action=action,
+                    ssid=ssid,
+                    source=source,
+                    ts=ts,
+                    config=self.ctx["config"],
+                )
+                if res.get("schedule_grace_check"):
+                    grace = int((res.get("home_wifi") or {}).get("grace_seconds") or 120)
+                    timer = threading.Timer(
+                        max(1, grace + 1),
+                        resolve_home_wifi_state,
+                        kwargs={"storage": storage, "config": self.ctx["config"]},
+                    )
+                    timer.daemon = True
+                    timer.start()
                 self._send_json(200, {"ok": True, **res})
             except ValueError as e:
                 self._send_json(422, {"error": str(e)})
