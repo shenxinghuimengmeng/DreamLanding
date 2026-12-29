@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from home_wifi import is_home_wifi_active, resolve_home_wifi_state
@@ -339,6 +339,79 @@ def suggest_chibi_pose(
     return "waiting"  # 默认日常，坐小凳子乖乖等你
 
 
+def _parse_iso_day(value: Any) -> Optional[date]:
+    raw = str(value or "").strip()[:10]
+    if not raw:
+        return None
+    try:
+        return date.fromisoformat(raw)
+    except ValueError:
+        return None
+
+
+def compute_cycle_status(
+    cycle_sig: Optional[Dict[str, Any]],
+    period_summary: Optional[Dict[str, Any]],
+    today: Optional[date] = None,
+) -> Dict[str, Any]:
+    """Single source of truth for menstrual status shared by App summary and GA."""
+    cur_day = today or date.today()
+    cycle_val = (
+        cycle_sig.get("value")
+        if isinstance(cycle_sig, dict) and cycle_sig.get("status") == "ok" and isinstance(cycle_sig.get("value"), dict)
+        else {}
+    )
+    latest = period_summary.get("latest") if isinstance(period_summary, dict) else None
+    latest = latest if isinstance(latest, dict) else None
+
+    sig_start = _parse_iso_day(cycle_val.get("last_start"))
+    rec_start = _parse_iso_day(latest.get("start_date")) if latest else None
+    rec_end = _parse_iso_day(latest.get("end_date")) if latest else None
+
+    in_period = bool(cycle_val.get("in_period"))
+    if not in_period and rec_start is not None:
+        if rec_end is not None:
+            in_period = rec_start <= cur_day <= rec_end
+        else:
+            # Match HomeView PeriodCardDisplayState default menstrualLen = 5 (days 1..5 => diff 0..4)
+            in_period = 0 <= (cur_day - rec_start).days < 5
+
+    # Prefer the most recent valid start date not in the future
+    candidates = [d for d in (sig_start, rec_start) if d is not None and d <= cur_day]
+    ref_start: Optional[date] = max(candidates) if candidates else (rec_start or sig_start)
+    last_start_str = ref_start.isoformat() if ref_start is not None else ""
+
+    day_num: Optional[int] = None
+    phase = ""
+    label = ""
+    summary_line = ""
+
+    if in_period:
+        phase = "menstrual"
+        if ref_start is not None:
+            d = (cur_day - ref_start).days + 1
+            if 1 <= d <= 15:
+                day_num = d
+        if day_num is not None:
+            label = f"月经第{day_num}天"
+            summary_line = f"生理期：{label}"
+        else:
+            label = "进行中"
+            summary_line = "生理期：进行中"
+    elif last_start_str:
+        label = f"最近 {last_start_str}"
+        summary_line = f"最近生理期：{last_start_str}"
+
+    return {
+        "in_period": in_period,
+        "phase": phase,
+        "day_num": day_num,
+        "start_date": last_start_str or None,
+        "label": label,
+        "summary_line": summary_line,
+    }
+
+
 def _home_summary_line(snap: Optional[Dict[str, Any]]) -> str:
     """把家状态快照压成一句中文，给状态感知用（Phase 4）。"""
     if not snap or not snap.get("ok"):
@@ -415,23 +488,8 @@ def build_clean_summary(
     shift_summary = storage.get_shift_summary()
 
     cycle_sig = signals.get("health.cycle") or {}
-    cycle_val = cycle_sig.get("value") if cycle_sig.get("status") == "ok" else None
-    in_period = bool(isinstance(cycle_val, dict) and cycle_val.get("in_period"))
-    # Cross-check persisted period records (including synced HealthKit ranges)
-    if not in_period and period_summary.get("latest"):
-        try:
-            from datetime import date as _date
-            today = _date.today()
-            latest_p = period_summary["latest"]
-            sd = _date.fromisoformat(str(latest_p.get("start_date", ""))[:10])
-            ed_str = str(latest_p.get("end_date") or "").strip()[:10]
-            if ed_str:
-                ed = _date.fromisoformat(ed_str)
-                in_period = sd <= today <= ed
-            else:
-                in_period = 0 <= (today - sd).days <= 5
-        except Exception:
-            pass
+    cycle_status = compute_cycle_status(cycle_sig, period_summary)
+    in_period = bool(cycle_status["in_period"])
     pose = suggest_chibi_pose(signals, len(pending), pending_todos_count=pending_todos_count, in_period=in_period)
 
     # Group pending parcels by station
@@ -503,11 +561,8 @@ def build_clean_summary(
         events = cal_sig["value"].get("events") or []
         if events:
             lines.append(f"今日日程：{len(events)}项（最近：{events[0].get('title', '未命名')}）")
-    if cycle_sig and cycle_sig["status"] == "ok" and isinstance(cycle_val, dict):
-        if cycle_val.get("in_period"):
-            lines.append("生理期：进行中")
-        elif cycle_val.get("last_start"):
-            lines.append(f"最近生理期：{cycle_val.get('last_start')}")
+    if cycle_status["summary_line"]:
+        lines.append(cycle_status["summary_line"])
     if pending:
         station_str = "、".join(f"{k}({len(v)}件)" for k, v in stations.items())
         lines.append(f"待取快递：{len(pending)}件 [{station_str}]")
@@ -559,6 +614,7 @@ def build_clean_summary(
         "todos": todos,
         "pending_todos_count": pending_todos_count,
         "period_summary": period_summary,
+        "cycle_status": cycle_status,
         "shift_summary": shift_summary,
         "latest_mood": latest_mood,
         "sleep_status": sleep_status,

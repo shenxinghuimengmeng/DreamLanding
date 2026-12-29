@@ -649,6 +649,77 @@ class DreamServerTest(unittest.TestCase):
         finally:
             storage.set_meta(META_KEY, "")
 
+    def test_11_cycle_status_single_source_of_truth(self) -> None:
+        from datetime import date
+        from adapter import compute_cycle_status
+
+        # 1) Day 1 of period
+        s1 = compute_cycle_status(
+            {"status": "ok", "value": {"in_period": True, "last_start": "2026-12-29"}},
+            {"count": 1, "latest": {"start_date": "2026-12-29", "end_date": ""}},
+            today=date(2026, 12, 29),
+        )
+        self.assertTrue(s1["in_period"])
+        self.assertEqual(s1["phase"], "menstrual")
+        self.assertEqual(s1["day_num"], 1)
+        self.assertEqual(s1["summary_line"], "生理期：月经第1天")
+
+        # 2) Day 3 inferred from persisted record when health.cycle says false
+        s3 = compute_cycle_status(
+            {"status": "ok", "value": {"in_period": False, "last_start": "2026-12-27"}},
+            {"count": 1, "latest": {"start_date": "2026-12-27", "end_date": ""}},
+            today=date(2026, 12, 29),
+        )
+        self.assertTrue(s3["in_period"])
+        self.assertEqual(s3["day_num"], 3)
+        self.assertEqual(s3["summary_line"], "生理期：月经第3天")
+
+        # 3) Explicit end_date overrides past default 5-day window
+        s_after = compute_cycle_status(
+            {"status": "ok", "value": {"in_period": False, "last_start": "2026-12-25"}},
+            {"count": 1, "latest": {"start_date": "2026-12-25", "end_date": "2026-12-28"}},
+            today=date(2026, 12, 29),
+        )
+        self.assertFalse(s_after["in_period"])
+        self.assertEqual(s_after["summary_line"], "最近生理期：2026-12-25")
+
+        # 4) Default 5-day window matches HomeView (day 6 is no longer inferred in_period)
+        s6 = compute_cycle_status(
+            {"status": "ok", "value": {"in_period": False, "last_start": "2026-12-24"}},
+            {"count": 1, "latest": {"start_date": "2026-12-24", "end_date": ""}},
+            today=date(2026, 12, 29),
+        )
+        self.assertFalse(s6["in_period"])
+        self.assertIsNone(s6["day_num"])
+
+        # 5) End-to-end /api/state/summary exposes cycle_status and matching summary_text
+        today_str = date.today().isoformat()
+        code, created = self._req("POST", "/api/periods", {"start_date": today_str, "flow": "normal"})
+        self.assertEqual(code, 201)
+        pid = created["item"]["id"]
+        try:
+            self._req(
+                "POST",
+                "/api/report",
+                {
+                    "schema_version": "1.0",
+                    "report_id": "rpt-cycle-001",
+                    "device_id": "iphone-test",
+                    "ts": f"{today_str}T10:00:00Z",
+                    "trigger_reason": "manual",
+                    "signals": {
+                        "health.cycle": {"status": "ok", "value": {"in_period": True, "last_start": today_str}},
+                    },
+                },
+            )
+            code_s, summary = self._req("GET", "/api/state/summary")
+            self.assertEqual(code_s, 200)
+            self.assertEqual(summary["cycle_status"]["summary_line"], "生理期：月经第1天")
+            self.assertIn("生理期：月经第1天", summary["summary_text"])
+            self.assertNotIn("生理期：进行中", summary["summary_text"])
+        finally:
+            self._req("DELETE", f"/api/periods/{pid}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
