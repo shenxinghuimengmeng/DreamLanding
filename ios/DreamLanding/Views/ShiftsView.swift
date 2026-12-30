@@ -34,6 +34,10 @@ struct ShiftsView: View {
         var id: String { isoDate }
     }
 
+    /// 网格固定只铺 4 周（28 格）。锚到最新一条排班所在周的周一，往前推 3 周；
+    /// 以后再往里加排班，整窗前移、更早的排班自动滚出去（不再显示）。
+    private static let windowWeeks = 4
+
     var body: some View {
         ScrollView {
             VStack(spacing: 14) {
@@ -115,8 +119,8 @@ struct ShiftsView: View {
                     .foregroundStyle(DreamTheme.bentoInkText.opacity(0.78))
             }
             Spacer()
-            if let total = summary?.totalCount, total > 0 {
-                Text("\(total) 天")
+            if !windowItems.isEmpty {
+                Text("\(windowItems.count) 天")
                     .font(.caption.weight(.bold))
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
@@ -210,9 +214,16 @@ struct ShiftsView: View {
 
     private var calendarGridSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("排班总览")
-                .font(.subheadline.weight(.bold))
-                .foregroundStyle(DreamTheme.inkPrimary)
+            HStack(spacing: 8) {
+                Text("排班总览")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(DreamTheme.inkPrimary)
+                Spacer()
+                Text(windowRangeText)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(DreamTheme.inkSecondary)
+                    .monospacedDigit()
+            }
 
             HStack(spacing: 6) {
                 ForEach(weekdayHeaders, id: \.self) { header in
@@ -224,7 +235,7 @@ struct ShiftsView: View {
             }
 
             LazyVGrid(columns: columns, spacing: 6) {
-                ForEach(calendarSlots) { slot in
+                ForEach(windowSlots) { slot in
                     if let item = slot.item {
                         VStack(spacing: 4) {
                             Text(shortDateText(item.shiftDate))
@@ -275,11 +286,26 @@ struct ShiftsView: View {
 
     private var listSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("明细（点击可编辑）")
-                .font(.subheadline.weight(.bold))
-                .foregroundStyle(DreamTheme.inkPrimary)
+            HStack {
+                Text("明细（点击可编辑）")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(DreamTheme.inkPrimary)
+                Spacer()
+                Text(windowRangeText)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(DreamTheme.inkSecondary)
+                    .monospacedDigit()
+            }
 
-            ForEach(items) { item in
+            if windowItems.isEmpty {
+                Text("最近一个月还没有排班。")
+                    .font(.caption)
+                    .foregroundStyle(DreamTheme.inkSecondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 8)
+            }
+
+            ForEach(windowItems) { item in
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
@@ -465,26 +491,48 @@ struct ShiftsView: View {
         return cal
     }()
 
-    private var calendarSlots: [CalendarSlot] {
-        guard !items.isEmpty else { return [] }
-        let dict = Dictionary(uniqueKeysWithValues: items.map { ($0.shiftDate, $0) })
-        let dates = items.compactMap { Self.isoFormatter.date(from: $0.shiftDate) }.sorted()
-        guard let minDate = dates.first, let maxDate = dates.last else { return [] }
+    /// 窗口锚点：最新一条排班所在周的周一；无排班时用今天所在周的周一。
+    private var windowAnchor: Date {
         let cal = Self.mondayCalendar
-        guard let startOfFirstWeek = cal.dateInterval(of: .weekOfYear, for: minDate)?.start,
-              let endOfLastWeekInterval = cal.dateInterval(of: .weekOfYear, for: maxDate),
-              let lastDayOfLastWeek = cal.date(byAdding: .day, value: -1, to: endOfLastWeekInterval.end) else {
-            return []
-        }
+        let latest = items
+            .compactMap { Self.isoFormatter.date(from: $0.shiftDate) }
+            .max() ?? Date()
+        return cal.dateInterval(of: .weekOfYear, for: latest)?.start ?? latest
+    }
+
+    /// 窗口起点（含）= 锚点往前推 (windowWeeks-1) 周。
+    private var windowStart: Date {
+        let cal = Self.mondayCalendar
+        return cal.date(byAdding: .day, value: -7 * (ShiftsView.windowWeeks - 1), to: windowAnchor) ?? windowAnchor
+    }
+
+    private var windowSlots: [CalendarSlot] {
+        let dict = Dictionary(uniqueKeysWithValues: items.map { ($0.shiftDate, $0) })
+        let cal = Self.mondayCalendar
         var slots: [CalendarSlot] = []
-        var cursor = startOfFirstWeek
-        while cursor <= lastDayOfLastWeek {
+        var cursor = windowStart
+        for _ in 0..<(ShiftsView.windowWeeks * 7) {
             let iso = Self.isoFormatter.string(from: cursor)
             slots.append(CalendarSlot(isoDate: iso, date: cursor, item: dict[iso]))
             guard let next = cal.date(byAdding: .day, value: 1, to: cursor) else { break }
             cursor = next
         }
         return slots
+    }
+
+    /// 明细只列窗口内的排班（窗口外的不显示）。
+    private var windowItems: [ShiftItem] {
+        let startISO = Self.isoFormatter.string(from: windowStart)
+        let endDate = Self.mondayCalendar.date(byAdding: .day, value: ShiftsView.windowWeeks * 7, to: windowStart) ?? windowStart
+        let endISO = Self.isoFormatter.string(from: endDate)
+        return items.filter { $0.shiftDate >= startISO && $0.shiftDate < endISO }
+            .sorted { $0.shiftDate < $1.shiftDate }
+    }
+
+    private var windowRangeText: String {
+        let cal = Self.mondayCalendar
+        let endDate = cal.date(byAdding: .day, value: ShiftsView.windowWeeks * 7 - 1, to: windowStart) ?? windowStart
+        return "\(Self.isoFormatter.string(from: windowStart)) ~ \(Self.isoFormatter.string(from: endDate))"
     }
 
     private func weekdayLabel(for iso: String) -> String {
@@ -570,7 +618,7 @@ struct ShiftsView: View {
             ShiftBulkSaveItem(
                 shift_date: $0.shiftDate,
                 raw_label: $0.rawLabel,
-                is_rest: $0.isRest,
+                is_rest: $0.isRest ? true : nil,
                 note: $0.note,
                 source: "ocr"
             )

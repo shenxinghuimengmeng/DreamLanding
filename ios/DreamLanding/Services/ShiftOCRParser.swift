@@ -37,6 +37,13 @@ struct ShiftOCRParseResult {
 }
 
 enum ShiftOCRParser {
+    private static let isoDayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
+
     struct ObsItem {
         let text: String
         let box: CGRect // Vision normalized coordinates (origin bottom-left)
@@ -296,6 +303,21 @@ enum ShiftOCRParser {
             regions[rIdx].cols = newCols
         }
 
+        // 2.5 整表前滚一年：导入的是「下一年的排班表」（如 12 月导次年 1 月表，表头本身无跨年线索，
+        //     锚定当前年会整表落在过去）时，把整张表的所有日期统一 +1 年
+        let allDates = regions.flatMap { $0.cols.compactMap { Self.isoDayFormatter.date(from: $0.isoDate) } }
+        if let latest = allDates.max(),
+           latest < Date().addingTimeInterval(-60 * 86400) {
+            for rIdx in regions.indices {
+                for cIdx in regions[rIdx].cols.indices {
+                    if let d = Self.isoDayFormatter.date(from: regions[rIdx].cols[cIdx].isoDate),
+                       let rolled = Calendar.current.date(byAdding: .year, value: 1, to: d) {
+                        regions[rIdx].cols[cIdx].isoDate = Self.isoDayFormatter.string(from: rolled)
+                    }
+                }
+            }
+        }
+
         // 3. 在每个表区块（限定 X 范围 + Y 范围）内定位目标姓名行 + 备注行
         var byDate: [String: ShiftOCRCandidate] = [:]
         let compactTarget = targetName.replacingOccurrences(of: " ", with: "")
@@ -384,6 +406,8 @@ enum ShiftOCRParser {
                 let cells = (assigned[col.isoDate] ?? []).sorted { $0.midX < $1.midX }
                 var label = cells.map(\.text).joined(separator: "").trimmingCharacters(in: .whitespacesAndNewlines)
                 let isRed = cells.contains { hasRedInk(in: cgImage, normalizedBox: $0.box) }
+                // 红字只作为「空白格 = 休」的兜底信号；有字样时以字样为准（红笔检出会误报，曾把整月都判成休）
+                let restByRed = isRed && label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
                 let specialNote = specialNoteMap[col.isoDate]
                 if let sn = specialNote, !sn.isEmpty {
@@ -401,7 +425,7 @@ enum ShiftOCRParser {
                 byDate[col.isoDate] = ShiftOCRCandidate(
                     shiftDate: col.isoDate,
                     rawLabel: finalLabel,
-                    isRest: isRed,
+                    isRest: restByRed,
                     note: specialNote ?? "",
                     confidence: avgConf
                 )
